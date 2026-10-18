@@ -12,20 +12,46 @@ layer's and the item's own, as SimHub combines them; blinking), the same page, t
 and colour stops, the same alignment, the same text. Prints every difference; the ones made on purpose (KNOWN, with why)
 are shown apart. Exit 1 if anything else differs, or the conversion has an element that is no item's (or part of one).
 
+The dash also runs in iRacing (make_mercedes_amg_gt3.py 9., tools/dashes/cross_sim.py). This check reads the LMU side: the
+game switches and null-safe wrappers are undone (cross_sim.lmu_view) and compared with the original as before; the iRacing
+parts (everything shown only while SimHub reports iRacing) are checked against what 9. should have made and listed apart,
+and cross_sim's audit must find nothing a game other than LMU would trip over.
+
 Not compared: sizes and places (the screen has its own fonts: make_mercedes_amg_gt3.py picks the closest and puts them
 where the original's ink is; simhub_ref.py draws the original for comparing by eye), and the take-turns conditions the
 conversion adds (an element under an overlay's box hides while the overlay shows: counted, listed with -v).
 """
-import json, os, re, sys
+import copy, json, os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import simhub_ref  # noqa: E402
+import cross_sim as CS  # noqa: E402
 
 args = [a for a in sys.argv[1:] if not a.startswith('-')]
 VERBOSE = '-v' in sys.argv
 DASH = args[0] if args else r'C:\Program Files (x86)\SimHub\PluginsData\Common\FXProRpmSync\Dashes\lmgt3-mercedes-amg-gt3.json'
 dash = json.load(open(DASH, encoding='utf-8-sig'))
-E = dash['Elements']
+AUDIT_PROBLEM = CS.audit(dash)   # (prints what the dash reads that only some games have)
+print()
+
+
+def lmu_side(elements):
+    """The elements as the LMU dash has them (every cross-sim rewrite undone), and the iRacing parts apart."""
+    lmu, ir = [], []
+    for e in copy.deepcopy(elements):
+        v = e.get('Visible')
+        if CS.IRACING in ([] if v is None else [v] if isinstance(v, str) else v):
+            ir.append(e)
+            continue
+        for f in CS.FIELDS:
+            x = e.get(f)
+            if isinstance(x, str): e[f] = CS.lmu_view(x)
+            elif isinstance(x, list): e[f] = [CS.lmu_view(c) for c in x]
+        lmu.append(e)
+    return lmu, ir
+
+
+E, IR_PARTS = lmu_side(dash['Elements'])
 orig = simhub_ref.Dash(simhub_ref.find('LMGT3 Mercedes AMG GT3'))
 SETS = {'LAPTIMES_LEFT': 'page', 'TiresLeft': 'page2', 'FLAGS': 'page3'}   # the widget -> its set of pages
 PAGE = re.compile(r'^\s*page([2-4])?\s*:\s*(\d+)\s*$')
@@ -88,10 +114,17 @@ def walk(lst, conds, where, opacity, page=None):
                           opacity=op, it=it))
 
 
+# (one rear left tyre temperature in the original takes its first inner reading from wheel 1: make_mercedes_amg_gt3.py 9.3 reads wheel 3's)
+tyre_slips = []
 for s in orig.json['Screens']:
     trig = ((s.get('OverlayTriggerExpression') or {}).get('Expression') or '').strip() if s.get('IsOverlayLayer') else ''
     walk(s.get('Items'), [norm(trig)] if trig else [], s['Name'], 1.0)
 
+
+for it in items:
+    if it['data'] and 'mTireInnerLayerTemperature' in it['data']:
+        fixed = norm(CS.tyre_expr_for_wheel(it['data']))
+        if fixed != it['data']: tyre_slips.append(f"{it['where']}/{it['name']}"); it['data'] = fixed
 
 # ---------- the conversion ----------
 def evis(e):
@@ -322,6 +355,33 @@ def part(e):
 
 parts = [i for i, e in enumerate(E) if i not in used and part(e)]
 extra = [f"#{i} {e['Type']} {e.get('Name')} {evis(e)[:2]}" for i, e in enumerate(E) if i not in used and i not in parts]
+# ---------- the iRacing parts (make_mercedes_amg_gt3.py 9.) ----------
+IR_EXPECTED = {'TWATER background', 'TWATER', 'VBATT background', 'VBATT', 'VBATT#', 'Rectangle TOIL', 'Rectangle TOIL border', 'TOIL background', 'TOIL',
+               'Rectangle TGEAR', 'Rectangle TGEAR border', 'TGEAR background', 'TGEAR', 'OilTemp#', 'GearTemp#'}
+LMU_ONLY = {'WTER background', 'WTER', 'OIL background', 'OIL', 'OilTemp#', 'Rect TIME', 'Rect TIME border', 'VE#', 'Energy background', 'Energy'}
+raw = dash['Elements']
+def conds_of(e):
+    v = e.get('Visible')
+    return [] if v is None else [v] if isinstance(v, str) else v
+if {e.get('Name') for e in IR_PARTS} != IR_EXPECTED:
+    problems.append(f"iRacing parts: expected {sorted(IR_EXPECTED)}, found {sorted({e.get('Name') for e in IR_PARTS})}")
+for e in IR_PARTS:
+    if e.get('PreviewVisible') is not False: problems.append(f"iRacing part {e.get('Name')} isn't hidden in previews (the LMU look is the default)")
+    if e['Type'] == 'value' and not {'ncalc:!(!([EngineIgnitionOn] or [Rpms]>0))', 'ncalc:!(changed(2000, ([EngineIgnitionOn] or [Rpms]>0)))'} <= set(conds_of(e)):
+        problems.append(f"iRacing value {e.get('Name')} doesn't hide while the ignition screens show")
+lmu_gated = [e for e in raw if CS.NOT_IRACING in conds_of(e)]
+if {e.get('Name') for e in lmu_gated} != LMU_ONLY:
+    problems.append(f"parts only for other games than iRacing: expected {sorted(LMU_ONLY)}, found {sorted({e.get('Name') for e in lmu_gated})}")
+if AUDIT_PROBLEM: problems.append('cross_sim audit: something a game other than LMU would trip over (above)')
+known.append(f"iRacing: {len(IR_PARTS)} elements shown only while SimHub reports iRacing (T WATER and V BATT on top, T OIL and T GEAR under them, "
+             f"from Mac's iRacing port of this dash), {len(lmu_gated)} (WATER, OIL, Energy) only while it doesn't (make_mercedes_amg_gt3.py 9.5)")
+known.append("every game-only raw property in a condition reads isnull(x, 0), and a turning engine counts as the ignition and the engine started: "
+             "undone here before comparing (cross_sim.lmu_view; make_mercedes_amg_gt3.py 9.1, 9.4)")
+known.append("values the games have under other names read if(game = 'IRacing', iRacing's, LMU's): headlight, wetness (WET, rain light), TC CUT / TC SLIP, "
+             "the ABS-off icon, the flag bars' yellow; tyre temperatures if(game = 'LMU', LMU's raw data, SimHub's): the LMU side is the original's formula (make_mercedes_amg_gt3.py 9.2, 9.3)")
+for t in tyre_slips:
+    known.append(f"{t}: the original's rear left averages wheel 1's first inner reading in; here wheel 3's (a copy and paste slip: its carcass and other readings are wheel 3's; make_mercedes_amg_gt3.py 9.3)")
+
 print(f'{len(items)} items in the SimHub dash, {len(used)} elements matched to them; {len(parts)} more are parts of matched '
       f'items (a box\'s border, an overlay screen\'s background, a text\'s frame); {len(turns)} hide while an overlay over them shows')
 print(f'\nmade on purpose ({len(known)}):')

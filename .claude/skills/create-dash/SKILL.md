@@ -485,6 +485,25 @@ built-in Mustang, `make_mustang.py` + `mustang_parity.py`):
 - **Characters the original stores broken** ("�" where "°" or "•" was meant: SimHub shows the replacement glyph):
   the intended character, as a picture; listed in the parity script.
 
+### One dash for more than one sim
+
+A dash made for one game can run in others by following `[DataCorePlugin.CurrentGame]` (the AMG GT3 runs in LMU and
+iRacing). `docs/cross-sim-dashes.md` has the evidence; `tools/dashes/cross_sim.py` the rules as code (`python
+tools/dashes/cross_sim.py audit DASH.json` lists what a dash reads that only some games have); `make_mercedes_amg_gt3.py`
+9. and its parity check are the worked example. In short:
+- **Null poisons conditions.** A property the game lacks is null; `!(null = 1)` is null, which `Visible` reads as false: a
+  "take turns" negation of an LMU-only overlay hides its element for good in iRacing (the gear digit). Read every game-only
+  raw property in a condition as `isnull(x, 0)`.
+- **Switch on the game**, not on whether a property exists: `if([DataCorePlugin.CurrentGame] = 'IRacing', iracing, lmu)` for
+  a value the games have under other names, `if(... = 'LMU', raw, SimHub's own)` where SimHub has a generic property.
+- **A turning engine counts** as the ignition and the engine started (`[EngineIgnitionOn] or [Rpms]>0`).
+- **A layout that differs is two sets of elements**, gated with `cross_sim.IRACING` / `NOT_IRACING` (written as negations so
+  the overlay showcase leaves them alone), the other game's set `PreviewVisible: false`, frames as four rectangles, and values
+  after the captions and boxes they sit next to (elements that come and go are drawn in the list's order).
+- **Gate every addition behind `fxdash check`, the parity check (it undoes the rewrites with `cross_sim.lmu_view`) and a copy
+  of the dash with the game name forced** (the offline demo always says LMU). A contributed iRacing port brought one with a
+  72 px font with no digits in a 40 px box: `check` catches it.
+
 ### The RAM drive (wheels with the RAM patch)
 
 With the patch, the static layer is kept as JPEG tiles and every shape that comes and goes with a fixed look and that

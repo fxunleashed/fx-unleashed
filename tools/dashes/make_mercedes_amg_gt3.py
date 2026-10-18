@@ -1,5 +1,7 @@
 """
-The "LMGT3 Mercedes AMG GT3" dash: Redadeg's SimHub dash (lmu-dashboards.com) converted 1:1 for the FX Pro.
+The "Mercedes AMG GT3" dash for Le Mans Ultimate and iRacing: Redadeg's SimHub dash "LMGT3 Mercedes AMG GT3"
+(lmu-dashboards.com) converted 1:1 for the FX Pro (LMU), and made to run in iRacing as well (9., tools/dashes/cross_sim.py,
+docs/cross-sim-dashes.md): in iRacing it shows Mac's iRacing port's layout and values.
 
     python tools/dashes/make_mercedes_amg_gt3.py [OUT.json]
         (default: SimHub's PluginsData\\Common\\FXProRpmSync\\Dashes\\lmgt3-mercedes-amg-gt3.json)
@@ -28,10 +30,11 @@ The import's own grouping of the ignition-on screen's copies of the lap time and
 SimHub commands) took two sets of pages of their own and left the main screen's tyre widget with only its first screen:
 the importer now puts a copy of a widget (same file, as many screens) in its set (Usb/SimHubImport.cs).
 """
-import base64, io, json, os, sys
+import base64, copy, io, json, os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import convert_kit as K  # noqa: E402
+import cross_sim as CS  # noqa: E402
 
 OUT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else \
     r'C:\Program Files (x86)\SimHub\PluginsData\Common\FXProRpmSync\Dashes\lmgt3-mercedes-amg-gt3.json'
@@ -65,10 +68,12 @@ def picture(im):
 # ---------------------------------------------------------------------------------------------------------------------
 # 1. Identity, and names for the three sets of pages
 d['Id'] = 'lmgt3-mercedes-amg-gt3'
-d['Name'] = 'LMGT3 Mercedes AMG GT3'
+d['Name'] = 'Mercedes AMG GT3 (LMU + iRacing)'
 d['Author'] = 'Redadeg (lmu-dashboards.com)'
 d['Description'] = ('Converted for the FX Pro by FX Unleashed from Redadeg\'s SimHub dash "LMGT3 Mercedes AMG GT3" '
-                    '(https://lmu-dashboards.com). Parts flip on their own, as in the original: the lap time box (lap time, '
+                    '(https://lmu-dashboards.com). One dash for Le Mans Ultimate and iRacing (the iRacing port is by Mac): it follows the game SimHub '
+                    'reports (iRacing: T WATER, V BATT, T OIL and T GEAR boxes, TC2 / TC3, track wetness, headlight flash). '
+                    'Parts flip on their own, as in the original: the lap time box (lap time, '
                     'last lap, predicted, best: Next page 1), the tyres over the left boxes (pressures and temperatures, '
                     'brakes: Next page 2) and the flag bars at the sides (Next page 3).')
 d['Source'] = 'Redadeg\'s SimHub dash "LMGT3 Mercedes AMG GT3", https://lmu-dashboards.com'
@@ -506,6 +511,118 @@ for x in E:
         if y is not x and set(own(x)) < set(own(y)) and K.pages_of(y) == K.pages_of(x):
             for c in negs:
                 if c not in vis(y): y['Visible'] = vis(y) + [c]; turns += 1
+
+# ---------------------------------------------------------------------------------------------------------------------
+# 9. iRacing as well. One dash for both games (tools/dashes/cross_sim.py has the rules, docs/cross-sim-dashes.md the reasons):
+# in iRacing it takes Mac's iRacing port of this dash (layout and values; in the port the
+# VBatt value used a font with no digits, so it is the dash's own digit font here, and its fixed "3" for MAP is left out:
+# MAP reads SimHub's engine map in both games). In LMU nothing changes but what 9.1, 9.3 and 9.4 say; the parity check
+# lists them as made on purpose. Everything here runs last: the steps above look for the original's own conditions.
+IR = 'GameRawData.Telemetry.'   # iRacing's raw telemetry (SimHub's property names are iRacing's own variable names)
+
+# 9.1 iRacing reports neither the ignition nor the engine as started to SimHub: a turning engine counts as both.
+CS.engine_running(E)
+
+# 9.2 Values the two games have under other names (a formula that holds the LMU text gets it as if(game = 'IRacing', ...)).
+yellow = [c for e in E for c in vis(e) if 'mSectorFlag01' in c][0][len('ncalc:'):]
+SWAPS = [
+    ('[GameRawData.CurrentPlayer.mHeadlights]', f'[{IR}dcHeadlightFlash]'),                 # the headlight icon
+    ('[GameRawData.Data.mAvgPathWetness]>0.39', f'[{IR}TrackWetness]>=4'),                  # WET / rain light (iRacing: lightly wet or more)
+    ('[GameRawData.PlayerNativeTelemetry.mTCCut]', f'[{IR}dcTractionControl2]'),            # the TC CUT pop-up and its value
+    ('[GameRawData.PlayerNativeTelemetry.mTCSlip]', f'[{IR}dcTractionControl3]'),           # the TC SLIP pop-up and its value
+    ("[lmuDataPlugin.Redadeg.lmu.Extended.VM_ANTILOCKBRAKESYSTEMMAP] == '0  (Off)'", '[ABSLevel]=0'),   # the ABS-off icon
+    (yellow, '[Flag_Yellow]=1'),   # the flag bars' yellow: LMU's own sector flags and the sector; iRacing's yellow flag
+]
+for lmu, ir in SWAPS: CS.swap(E, lmu, ir)
+# (the energy value is for LMU only and hidden in iRacing, but its formula still runs there: on a missing raw game object
+# SimHub logs an error for it every 30 s; in iRacing it reads 0)
+CS.swap(E, '[GameRawData.PlayerNativeTelemetry.mVirtualEnergy]*100', '0')
+
+# 9.3 LMU's tyre temperatures need its raw data; every other game has SimHub's. (And the one rear left that takes its first
+# inner reading from wheel 1 takes wheel 3's: the original's copy and paste slip; the parity check lists it.)
+tyre_fixed = []
+for e in E:
+    b = e.get('Bind') or ''
+    if e['Type'] == 'value' and 'mTireInnerLayerTemperature' in b:
+        body = CS.tyre_expr_for_wheel(b[len('ncalc:'):])
+        if body != b[len('ncalc:'):]: tyre_fixed.append(e['Name'])
+        e['Bind'] = 'ncalc:' + CS.lmu_or(body, f"[TyreTemperature{CS.CORNER[re.search(r'mWheels0(.)', body).group(1)]}]")
+
+# 9.4 A game without a property reads null, and null poisons a negation: !(null = 1) is null, which hides what takes turns
+# with an LMU-only overlay (the gear, under the pit request) for good. Every raw game property in a condition reads
+# isnull(x, 0).
+CS.null_safe(E)
+
+# 9.5 The layout that differs. LMU (as before): WATER and OIL on top, the ENERGY box under them. iRacing: T WATER, V BATT on
+# top, T OIL and T GEAR under them (Mac's port; T GEAR has no iRacing data in SimHub: its box shows "-").
+# The iRacing parts carry the iRacing condition (and are hidden in previews, which show the LMU look); the LMU parts the
+# opposite one. Frames that come and go are four rectangles, as in 7.
+def only(name, typ, y=None):
+    h = [e for e in E if e.get('Name') == name and e['Type'] == typ and (y is None or e['Y'] == y) and not K.pages_of(e) and not own(e)]
+    assert len(h) == 1, (name, typ, y, len(h))
+    return h[0]
+
+
+def sides(e):
+    b, n = e['Border'], e.get('Name')
+    line = {k: v for k, v in e.items() if k in ('Visible', 'PreviewVisible')}
+    return [dict(line, Type='rect', Name=n, X=e['X'], Y=e['Y'], W=e['W'], H=b, Color=e['Color']),
+            dict(line, Type='rect', Name=n + ' border', X=e['X'], Y=e['Y'] + e['H'] - b, W=e['W'], H=b, Color=e['Color']),
+            dict(line, Type='rect', Name=n + ' border', X=e['X'], Y=e['Y'] + b, W=b, H=e['H'] - 2 * b, Color=e['Color']),
+            dict(line, Type='rect', Name=n + ' border', X=e['X'] + e['W'] - b, Y=e['Y'] + b, W=b, H=e['H'] - 2 * b, Color=e['Color'])]
+
+
+lmu_water = [only('WTER background', 'rect'), only('WTER', 'image')]
+lmu_oil = [only('OIL background', 'rect'), only('OIL', 'image'), only('OilTemp#', 'value', 118)]
+frame_lmu = only('Rect TIME', 'box', 188)
+lmu_energy = [only('VE#', 'value'), only('Energy background', 'rect'), only('Energy', 'image')]
+oil_value = only('OilTemp#', 'value', 118)
+box_top_left, box_top_right = only('Rectangle OIL', 'box', 86), only('Rectangle WAT', 'box', 86)   # (their names are the other way round)
+caption_bg, caption_pic = copy.deepcopy(only('OIL background', 'rect')), copy.deepcopy(only('OIL', 'image'))
+caption_font = [it for it in orig.items if it.name == 'OIL'][0]
+
+
+def caption(box, text, name, y):
+    """A caption on a frame's top line, as WATER and OIL have it: the text as a picture in the original's font, centred on
+    the frame, over a black rectangle that cuts the line."""
+    im = K.text_picture(orig, caption_font, text, '#FFFFFF')[0]
+    x = box['X'] + (box['W'] - im.width) // 2
+    key = f'text {name} {len(d["Images"])}@{im.width}x{im.height}'
+    d['Images'][key] = picture(im)
+    return [dict(copy.deepcopy(caption_bg), Name=name + ' background', X=x - 4, Y=y - 5, W=im.width + 8, H=24),
+            dict(copy.deepcopy(caption_pic), Name=name, Image=key, X=x, Y=y, W=im.width, H=im.height)]
+
+
+def value(name, x, y, bind, fmt, sample):
+    v = copy.deepcopy(oil_value)
+    v.update(Name=name, X=x, Y=y, Bind=bind, Format=fmt, Samples=[sample], PreviewText=sample)
+    return v
+
+
+ir_top = (caption(box_top_left, 'T WATER', 'TWATER', 86) + caption(box_top_right, 'V BATT', 'VBATT', 86)
+          + [value('VBATT#', oil_value['X'], oil_value['Y'], f'ncalc:[{IR}Voltage]', '0.0', '14.2')])
+frame_oil = dict(copy.deepcopy(box_top_left), Name='Rectangle TOIL', X=23, Y=188, W=121, H=86)
+frame_gear = dict(copy.deepcopy(box_top_right), Name='Rectangle TGEAR', X=155, Y=188, W=121, H=86)
+ir_second = (sides(frame_oil) + caption(frame_oil, 'T OIL', 'TOIL', 188) + sides(frame_gear) + caption(frame_gear, 'T GEAR', 'TGEAR', 188)
+             + [value('OilTemp#', 36, 220, 'ncalc:[OilTemperature]', '0', '188'),
+                value('GearTemp#', 167, 220, "ncalc:'-'", 'text', '-')])
+for v in ir_top + ir_second:
+    # (a value keeps its ignition screens' take-turns: it hides while they show)
+    v['Visible'] = [c for c in vis(v) if c.startswith('ncalc:!(')]
+CS.gate(ir_top + ir_second, CS.IRACING, preview=False)
+CS.gate(lmu_water + lmu_oil + [frame_lmu] + lmu_energy, CS.NOT_IRACING)
+
+# (Elements that come and go are drawn in the list's order, not under the static picture as before: the energy value goes
+# after its caption and the black box behind it, or each change of the value drew them over its top rows again, a flash.)
+E[:] = [e for e in E if e is not lmu_energy[0]]
+at = E.index(lmu_oil[1]) + 1
+E[at:at] = ir_top
+at = E.index(lmu_energy[2]) + 1
+E[at:at] = [lmu_energy[0]] + ir_second
+i = E.index(frame_lmu)
+E[i:i + 1] = sides(frame_lmu)
+for k in [k for k in d['Images'] if not any(e.get('Image') == k for e in E)]:
+    del d['Images'][k]
 
 json.dump(d, open(OUT, 'w', encoding='utf-8'), indent=1)
 bands = K.fx('fit-bands', OUT)['changes']
