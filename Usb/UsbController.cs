@@ -1213,7 +1213,12 @@ namespace User.FXProRpmSync
             {
                 // always onto page 0, even from one of the wheel's own dashes: drawing on that dash's page kept its
                 // screen timers, which brought its widgets back over the plugin's dash
-                screen = new FxHostScreen(conn) { Waiting = () => SendLeds(clock.Elapsed.TotalSeconds) };
+                screen = new FxHostScreen(conn)
+                {
+                    Waiting = () => SendLeds(clock.Elapsed.TotalSeconds),
+                    // gaps in long bursts for the wheel's button reports (paddle shifts): see FxHostScreen.ReportGapMs
+                    LastReport = () => plugin.Buttons is WheelButtons b && b.Found ? b.LastReportTicks : 0,
+                };
                 screen.Take();
                 shownPage = null;
             }
