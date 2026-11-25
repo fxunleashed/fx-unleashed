@@ -326,6 +326,56 @@ namespace User.FXProRpmSync
         public FxHostScreen(FxConnection c) { this.c = c; }
 
         /// <summary>
+        /// When the wheel last sent a button report (UTC ticks; 0 = not known, no reader), for the gaps that let its reports
+        /// through (GiveReportsRoom). Null = no gaps.
+        /// </summary>
+        public Func<long> LastReport;
+
+        /// <summary>
+        /// The wheel sends no button reports while screen packets come back to back: a 1 KB burst stopped them for ~60 ms,
+        /// 4 KB for ~190 ms, the time the burst takes at the pace above, whatever it draws (file data that draws nothing
+        /// too), and a paddle tap inside such a stop is lost (2026-11-24, 522 stops logged with the Peugeot 9X8 dash, its
+        /// hybrid light switching as the driver lifts and brakes). So before a packet, when the last report is older than
+        /// this, the next packet waits for one (up to ReportWaitMs): a report at least about this often while the screen is
+        /// busy. 0 = off.
+        /// </summary>
+        public static int ReportGapMs = 20;
+
+        /// <summary>The longest a packet waits for a report (the wheel sends one about every millisecond when it can).</summary>
+        public static int ReportWaitMs = 5;
+
+        /// <summary>Reports older than this: they stopped for another reason (stuck, unplugged; the re-arm's business), and
+        /// packets don't wait for them (else every packet would wait its full ReportWaitMs).</summary>
+        private const int ReportsGoneMs = 100;
+
+        /// <summary>Diagnostics: packets that waited for a report, the time they waited (ticks), and waits no report ended.</summary>
+        public long ReportWaits, ReportWaitTicks, ReportWaitMisses;
+
+        /// <summary>The gap rule (GiveReportsRoom): wait for a report before the next packet when the last one is this old.</summary>
+        internal static bool ShouldWaitForReport(long nowTicks, long lastReportTicks)
+        {
+            if (ReportGapMs <= 0 || lastReportTicks <= 0) return false;
+            long age = nowTicks - lastReportTicks;
+            return age >= ReportGapMs * TimeSpan.TicksPerMillisecond && age < ReportsGoneMs * TimeSpan.TicksPerMillisecond;
+        }
+
+        /// <summary>Before a screen packet: when the wheel hasn't sent a button report for ReportGapMs, nothing is sent
+        /// until one comes (or ReportWaitMs passes), so its reports get through a long burst (see ReportGapMs).</summary>
+        private void GiveReportsRoom()
+        {
+            var f = LastReport;
+            if (f == null) return;
+            long last = f(), start = DateTime.UtcNow.Ticks;
+            if (!ShouldWaitForReport(start, last)) return;
+            ReportWaits++;
+            long until = start + ReportWaitMs * TimeSpan.TicksPerMillisecond, now = start;
+            // a spin, not a sleep: Thread.Sleep(1) can take a whole timer tick (15.6 ms) on Windows
+            while (f() == last && (now = DateTime.UtcNow.Ticks) < until) Thread.Yield();
+            if (f() == last) ReportWaitMisses++;
+            ReportWaitTicks += DateTime.UtcNow.Ticks - start;
+        }
+
+        /// <summary>
         /// Stops the wheel's own screen output. The wheel sends each command as two writes (text, then FF FF FF), so
         /// taking over can leave half a command in the screen's parser; a lone terminator 30 ms later clears it.
         /// </summary>
@@ -412,6 +462,7 @@ namespace User.FXProRpmSync
                 {
                     int n = Math.Min(61, data.Length - o);
                     Array.Copy(data, o, pending, 0, n);
+                    GiveReportsRoom();
                     c.ScreenBytes(pending, n);
                     Bytes += n;
                 }
@@ -449,6 +500,7 @@ namespace User.FXProRpmSync
                     if (credit < n) Thread.Sleep(Math.Min(10, (int)Math.Ceiling((n - credit) * 1000 / Rate)));
                 }
                 credit -= n;
+                GiveReportsRoom();
             }
             c.ScreenBytes(pending, n);
             Bytes += n;
