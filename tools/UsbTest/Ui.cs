@@ -211,6 +211,7 @@ static class UiTest
                 // the whole image (support only): its failure opens Screen recovery, where the whole-image section is
                 ("full-failed", () => { card.GetType().GetField("flowMode", flags).SetValue(card, "full"); Call(card, "Answer", "failed"); }),
                 ("full-done", () => { card.GetType().GetField("flowMode", flags).SetValue(card, "full"); Call(card, "CheckAnswered", "off"); }),
+                ("recovery", () => { Call(card, "CloseStep"); ((System.Windows.Controls.Expander)card.GetType().GetField("recovery", flags).GetValue(card)).IsExpanded = true; }),
             })
             {
                 act();

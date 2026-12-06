@@ -37,6 +37,33 @@ namespace User.FXProRpmSync
         /// screen needs a power cycle first, then Test).
         /// </summary>
         public bool ScreenRamDrive = false;
+        /// <summary>Wheel patch build 10+: screen commands sent compact and expanded by the wheel (about twice the
+        /// drawing a second). Used only when the wheel's expander reads back intact; off = plain text, as before.</summary>
+        public bool FastLink = true;
+        /// <summary>With FastLink: the speed between the wheel and the screen while the plugin holds the screen, 921600
+        /// (the default) or 512000 (the wheel's own). At 512000 the wire carries ~46 KB/s of screen text, at 921600 ~75;
+        /// measured on the wheel 2026-12-05 (FXProDashes docs/screen-faster.md).</summary>
+        public int FastLinkSpeed = 921600;
+        /// <summary>Above 0: every dash is updated this many times a second (15, 30 or 60), whatever it was made for. 0: each
+        /// dash's own rate (10 unless it says otherwise).</summary>
+        public int ForceFrameRate = 0;
+        /// <summary>
+        /// The most times a second a dash is updated, for every dash: 0 = no limit (each dash at its own rate; one that
+        /// doesn't name a rate at 60 where the wheel can tell the plugin what the screen has done, patch build 11, and at
+        /// 10 elsewhere), or 60, 30, 15, 10.
+        /// </summary>
+        public int FrameRateLimit = 0;
+        /// <summary>The same for one dash, by its id (overrides FrameRateLimit; absent or 0: follows it).</summary>
+        public Dictionary<string, int> DashFrameRates = new Dictionary<string, int>();
+        public int LimitFor(string dashId) =>
+            dashId != null && DashFrameRates != null && DashFrameRates.TryGetValue(dashId, out int c) && c > 0 ? c : FrameRateLimit;
+        /// <summary>A 60 fps dash that keeps leaving frames out is shown at a steady 30 instead (the default).</summary>
+        public bool AutoFrameRate = true;
+        /// <summary>Wheel patch build 11: an update is sent only when the screen has answered that it's done with the one
+        /// before. Off by default: on the wheel (2026-12-05) the wheel stopped reporting the screen's answers after a
+        /// while (cause not found; the trace is in the gate's timeout), and without it sending is paced by the ledger of
+        /// the screen's time (FxHostScreen), which needs no answers and runs on every build.</summary>
+        public bool ScreenGate = false;
         /// <summary>With the RAM drive: load the whole rotation (the car's dashes) with the first dash, so switching is
         /// instant afterwards (as many as fit, in rotation order).</summary>
         public bool PreloadRotation = true;
@@ -411,6 +438,15 @@ namespace User.FXProRpmSync
         private string[] dashProps = new string[0], lightProps = new string[0];
 
         /// <summary>What DataUpdate reads for us: the dash's bindings and the lights' (custom alerts, DIFF encoder).</summary>
+        /// <summary>What the dash reads: all of it, or (DashDefinition.PagedBindings) what the pages shown read.</summary>
+        private void UpdateDashProps()
+        {
+            var d = dash;
+            var all = d == null ? Enumerable.Empty<string>() : d.PagedBindings ? d.BindingsOn(DashPageIn) : d.Bindings;
+            dashProps = all.Where(b => b.StartsWith("prop:", StringComparison.OrdinalIgnoreCase) || SimHubFormulas.IsFormula(b)).ToArray();
+            UpdateProps();
+        }
+
         private void UpdateProps() => props = dashProps.Concat(lightProps).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
         public string State { get; private set; } = "Off";
@@ -446,6 +482,11 @@ namespace User.FXProRpmSync
         public string[] Props => props;
         /// <summary>The active dash's JavascriptExtensions folder (imported SimHub dashes), for js: bindings.</summary>
         public string ScriptsFolder { get; private set; }
+        /// <summary>Milliseconds of formula evaluation per data update for the active dash (0 = no limit): set for a dash
+        /// with DashDefinition.PagedBindings.</summary>
+        public int FormulaBudgetMs { get; private set; }
+        /// <summary>Diagnostics: how long the last whole round of the dash's formulas took (ms), and how many formulas it has.</summary>
+        public static double FormulaRoundMs; public static int FormulaCount;
 
         public UsbController(FXProRpmSyncPlugin plugin)
         {
@@ -673,6 +714,7 @@ namespace User.FXProRpmSync
         {
             int all = Interlocked.Exchange(ref pageSteps, 0);
             var d = dash;
+            bool flipped = false;
             for (int set = 0; set < DashPages.MaxSets; set++)
             {
                 int steps = all + Interlocked.Exchange(ref setSteps[set], 0);
@@ -680,11 +722,13 @@ namespace User.FXProRpmSync
                 if (steps == 0 || d == null || count < 2) continue;
                 int now = DashPages.Step(DashPageIn(set), steps, count);
                 if (set == 0) page = now; else setPages[set - 1] = now;
+                flipped = true;
                 lastDash = -1; // drawn at once, not at the next 10 Hz tick
                 if (previewDash != null || d.Id == null) continue; // a designer preview isn't remembered
                 if (s.DashPages == null) s.DashPages = new Dictionary<string, int>();
                 lock (s.DashPages) s.DashPages[PageKey(d, set)] = now;
             }
+            if (flipped && d.PagedBindings) UpdateDashProps();
         }
 
         /// <summary>SimHub's current values while a game runs (else null), for the designer's live render.</summary>
@@ -847,6 +891,43 @@ namespace User.FXProRpmSync
             }
         }
 
+        /// <summary>How many times a second the dash on the screen is updated (DashDefinition.Rate; 10 for anything else).</summary>
+        public int DashRate { get; private set; } = 10;
+        // (what RateFor last said for the dash showing: a change is taken up at once)
+        private int rateWanted;
+
+        /// <summary>SimHub's data comes this often (updates a second with a game running; 0 = not known yet). The free
+        /// SimHub sends 10 a second, a licensed one 60: a dash can't show anything faster than its data comes.</summary>
+        public static double DataHz;
+        /// <summary>SimHub's data comes too slowly for more than 10 dash updates a second (the free version).</summary>
+        public static bool SlowData => DataHz > 0 && DataHz < 20;
+
+        /// <summary>
+        /// How often this dash is updated: its own rate (one that names none: 60 where the wheel shows what the screen has
+        /// answered, so an update never goes before the last is done; 10 elsewhere, as ever), at most the user's limit
+        /// for it, and at most 10 while SimHub's data comes 10 times a second (not in the demo, which has its own).
+        /// </summary>
+        public int RateFor(DashDefinition d, bool ownData)
+        {
+            if (d == null) return 10;
+            if (DashDefinition.RateOverride > 0) return d.Rate;
+            int rate = d.FrameRate > 0 ? d.Rate : 60;   // (no rate of its own: 60, on every wheel build; a dash that can't keep it is stepped down to 30 in the loop)
+            int limit = S.LimitFor(d.Id);
+            if (limit > 0) rate = Math.Min(rate, limit);
+            if (!ownData && SlowData) rate = Math.Min(rate, 10);
+            return DashDefinition.Snap(rate);
+        }
+        // (the automatic step down from 60 to 30, see the loop)
+        private int rateFrames, rateLate, rateStrikes;
+        private double rateWindowAt;
+        private bool rateLowered;
+        private bool dashIsSaver;   // the dash showing is a screensaver (a clock, a picture): it draws from the PC's own data, so SimHub's data rate doesn't hold it back
+        /// <summary>The dash showing was stepped down to 30 updates a second because it couldn't keep its own rate.</summary>
+        public bool RateLowered => rateLowered;
+        private bool fastClock;
+        [System.Runtime.InteropServices.DllImport("winmm.dll")] private static extern uint timeBeginPeriod(uint ms);
+        [System.Runtime.InteropServices.DllImport("winmm.dll")] private static extern uint timeEndPeriod(uint ms);
+
         private void Loop()
         {
             while (!stop)
@@ -865,9 +946,20 @@ namespace User.FXProRpmSync
                         wake.WaitOne(500);
                         continue;
                     }
-                    if (reprobe) { reprobe = false; path = null; status = null; build = -1; nextProbe = DateTime.MinValue; }
+                    if (reprobe) { reprobe = false; path = null; status = null; build = -1; expanderIntact = null; nextProbe = DateTime.MinValue; }
                     if (forgetScreenFiles) { forgetScreenFiles = false; ram.Forget(); screenKey = null; plugin.SaveSettings(); }
                     var s = S;
+                    if (DashDefinition.RateOverride != s.ForceFrameRate)
+                    {
+                        DashDefinition.RateOverride = s.ForceFrameRate;
+                        if (dash != null && saver == null) { DashRate = rateWanted = RateFor(dash, demoOn || frameTesting || dashIsSaver); rateFrames = rateLate = rateStrikes = 0; rateWindowAt = 0; rateLowered = false; }   // (the dash showing follows at once)
+                    }
+                    // (the user's limit changed, SimHub's data rate became known, the demo started: the dash follows)
+                    if (dash != null && saver == null && renderer != null)
+                    {
+                        int want = RateFor(dash, demoOn || frameTesting || dashIsSaver);
+                        if (want != rateWanted) { DashRate = rateWanted = want; rateFrames = rateLate = rateStrikes = 0; rateWindowAt = 0; rateLowered = false; }
+                    }
                     bool testing = Testing;
                     if (!s.Enabled && !testing)
                     {
@@ -905,7 +997,12 @@ namespace User.FXProRpmSync
                     }
                     if (conn == null && neo == null && fx == null) Open();
                     RunFrame(s, source, testing, sleeping);
-                    wake.WaitOne(15); // a settings change wakes it early, so the wheel shows it at once
+                    // (a dash faster than 10 a second: the loop on a 1 ms clock while it shows)
+                    bool fast = renderer != null && DashRate > 10;
+                    if (fast != fastClock) { fastClock = fast; try { if (fast) timeBeginPeriod(1); else timeEndPeriod(1); } catch { } }
+                    // (waking just before the next update is due, not every millisecond)
+                    int untilNext = fast ? (int)Math.Floor((lastDash + 1.0 / DashRate - clock.Elapsed.TotalSeconds) * 1000) - 1 : 15;
+                    wake.WaitOne(Math.Max(1, Math.Min(15, untilNext))); // a settings change wakes it early, so the wheel shows it at once
                 }
                 catch (Exception ex)
                 {
@@ -918,6 +1015,7 @@ namespace User.FXProRpmSync
                     wake.WaitOne(2000);
                 }
             }
+            if (fastClock) { fastClock = false; try { timeEndPeriod(1); } catch { } }
             Deactivate();
         }
 
@@ -938,7 +1036,7 @@ namespace User.FXProRpmSync
             Deactivate();
             model = to;
             engine = new LightEngine(to);
-            path = null; status = null; neoSerial = null; build = -1;
+            path = null; status = null; neoSerial = null; build = -1; expanderIntact = null;
             nextProbe = DateTime.MinValue;
             Setup.Reset();
             appliedVersion = -1;
@@ -989,7 +1087,7 @@ namespace User.FXProRpmSync
                 // read-only first: the status says which wheel and app; only an FX in app 1.3.5 is ever written to
                 if (p == null) { path = null; status = null; Setup.Poll(); return; }
                 Setup.Reset();
-                if (p != path) { path = p; status = null; build = -1; }
+                if (p != path) { path = p; status = null; build = -1; expanderIntact = null; }
                 if (status != null) return;
                 status = FxUsb.ReadStatus(p);
                 if (status?.IsFxApp != true) { build = -1; return; }
@@ -1017,12 +1115,19 @@ namespace User.FXProRpmSync
                 }
                 // the screen's RAM files are only still there if the wheel kept power: our token in the marker word says
                 // so (read before the build query, which clears that word)
-                if (ram.Count > 0 && !(status?.IsSupportedApp == true && ram.TokenMatches(status.Marker)))
+                bool kept = status?.IsSupportedApp == true && ram.TokenMatches(status.Marker);
+                if (ram.Count > 0 && !kept && status?.IsSupportedApp == true)
+                    // (build 11: a session that ended without handing back left the screen's answer count in the status
+                    // word; the token's second copy says whether the wheel kept power. Older builds don't answer: null)
+                    try { using (var c = new FxConnection(p)) kept = ram.TokenWordMatches(FxLink.Peek32(c, p, FxLink.TokenAt)); } catch { }
+                if (ram.Count > 0 && !kept)
                 {
                     ram.Forget();
                     SimHub.Logging.Current.Info("[FXProRpmSync] USB mode: the wheel lost power, the screen's RAM files are gone");
                 }
                 build = (status?.IsSupportedApp == true ? FxUsb.QueryBuild(p) : null) ?? -1;
+                // (testing: the wheel treated as an older patch build, to try what users of that build get)
+                if (build > MaxBuild) build = MaxBuild;
                 // a power-cycle check is still waiting (ExpectPowerCycle; e.g. this was a re-probe after a lend, or a retry):
                 // the build query just cleared the marker word, so put the token back before anything reads it again
                 if (powerToken != 0 && status?.IsSupportedApp == true)
@@ -1045,6 +1150,660 @@ namespace User.FXProRpmSync
         }
 
         private volatile int build = -1; // -1 = unknown (read by the UI thread)
+
+        /// <summary>The RAM drive's power token where a later connect looks for it: the status word, and (build 11, where
+        /// the status word shows the screen's answer count while a session runs) a word of the control block.</summary>
+        private void WriteToken()
+        {
+            var c = conn;
+            if (c == null) return;
+            try
+            {
+                int token = ram.Token();
+                if (screen?.Mirror != true) c.WriteRam(FxUsb.MarkerWord, BitConverter.GetBytes((uint)token));
+                if (build >= FxLink.ServiceBuild) c.WriteRam(FxLink.TokenAt, BitConverter.GetBytes(FxLink.TokenWord(token)));
+            }
+            catch { }
+        }
+
+        // ---------- build 10: compact screen commands, the wheel read back (FxLink) ----------
+
+        /// <summary>The wheel's expander read back as built (null: not asked yet on this connection).</summary>
+        private bool? expanderIntact;
+        // (when the screen first wasn't done with the last update, for the gate's own timeout)
+        private double gateSince, gateRetryAt;
+        /// <summary>The screen-answer gate on or off for this run whatever the setting says (`/api/wheel/link?gate=`).</summary>
+        public static bool? GateOverride;
+        private int gateTimeouts; private long gateMarkers; private bool screenStuckLogged;
+        private long dashUpdates;
+        /// <summary>Dash updates drawn since the plugin started, and the rate of the dash showing (diagnostics; read without asking the wheel anything).</summary>
+        public static long DashUpdatesTotal; public static int DashRateNow;
+        public static bool GateProbe;
+        /// <summary>Testing (`/api/wheel/link?as=9`): the wheel's patch build is taken to be at most this.</summary>
+        public static int MaxBuild = int.MaxValue;
+        public void Reprobe() { reprobe = true; wake.Set(); }
+        public static long ProbeUpdates, ProbeCommands, ProbeSlow;
+        public static double ProbeRealMs, ProbeModelMs, ProbeSlowRealMs, ProbeSlowModelMs;
+        /// <summary>For the settings page and the API: "compact" / why not.</summary>
+        public string FastLinkState { get; private set; } = "off";
+
+        /// <summary>After taking the screen: compact mode, when the wheel runs build 10+, the setting allows it and the
+        /// expander's flash page reads back exactly as built.</summary>
+        private void StartFastLink()
+        {
+            try
+            {
+                DashRenderer.FrameBudgetBytes = DashRenderer.PlainFrameBudgetBytes; FrameHold.SetRate(25000);
+                if (model != WheelModel.FxPro || screen == null || conn == null) { FastLinkState = "off"; return; }
+                if (build < FxLink.Build) { FastLinkState = "off (needs wheel patch build 10)"; return; }
+                if (!S.FastLink) { FastLinkState = "off (switched off)"; return; }
+                FxLink.StatusWord = () => S.ScreenRamDrive ? (uint)ram.Token() : 0u;
+                if (expanderIntact == null)
+                {
+                    var page = FxLink.Page(build);
+                    var sum = page.Length > 0 ? FxLink.Sum(conn, path, FxLink.ExpandAt, page.Length) : null;
+                    expanderIntact = page.Length > 0 && sum == page.Sum;
+                    SimHub.Logging.Current.Info(expanderIntact == true
+                        ? "[FXProRpmSync] USB mode: the wheel's compact-command code reads back intact: compact screen commands on"
+                        : page.Length == 0 ? $"[FXProRpmSync] USB mode: wheel patch build {build} is newer than this plugin knows: plain screen commands (as build 9)"
+                        : $"[FXProRpmSync] USB mode: the wheel's compact-command code reads back as {(sum.HasValue ? sum.Value.ToString("X8") : "nothing")}, not {page.Sum:X8}: plain screen commands (as build 9)");
+                }
+                // Which speed the screen is on: its own 512000, or 921600 when a session that used it ended without
+                // handing back (the wheel's UART and the screen keep their speeds until the wheel is powered off).
+                int at = 0;
+                foreach (int speed in new[] { 512000, 921600 })
+                {
+                    screen.AssumeLinkSpeed(speed);
+                    if (ScreenAnswers()) { at = speed; break; }
+                }
+                // (once more after a moment: right after SimHub starts the screen can still be busy with what the session
+                // before left it, and a session that takes that for "no answer" runs on the slow link until SimHub restarts)
+                if (at == 0)
+                {
+                    Thread.Sleep(700);
+                    foreach (int speed in new[] { 512000, 921600 })
+                    {
+                        screen.AssumeLinkSpeed(speed);
+                        if (ScreenAnswers()) { at = speed; break; }
+                    }
+                }
+                if (at == 0)
+                {
+                    screen.AssumeLinkSpeed(512000);
+                    FastLinkState = "off (the screen doesn't answer)";
+                    SimHub.Logging.Current.Warn("[FXProRpmSync] USB mode: the screen answers at neither 512000 nor 921600: plain screen commands at 512000");
+                    return;
+                }
+                if (at != 512000) SimHub.Logging.Current.Info($"[FXProRpmSync] USB mode: the screen was left at {at}");
+                if (expanderIntact != true) { if (at != 512000) screen.SetLinkSpeed(512000); FastLinkState = "off (the wheel's code for it didn't read back right)"; return; }
+                screen.EnableCompact();
+                FastLinkState = "compact";
+                FxHostScreen.CompactRate = FxHostScreen.CompactRate512;
+                if (S.FastLinkSpeed != 921600 && at == 921600) screen.SetLinkSpeed(512000);
+                if (S.FastLinkSpeed == 921600)
+                {
+                    // the faster wire, kept only if the screen answers on it
+                    screen.SetLinkSpeed(921600);
+                    if (ScreenAnswers())
+                    {
+                        FxHostScreen.CompactRate = FxHostScreen.CompactRate921;
+                        FastLinkState = "compact, 921600";
+                    }
+                    else
+                    {
+                        screen.AssumeLinkSpeed(512000);   // the screen didn't follow: the wheel back to its speed
+                        SimHub.Logging.Current.Warn("[FXProRpmSync] USB mode: the screen didn't answer at 921600: staying at 512000" + (ScreenAnswers() ? "" : " (no answer there either)"));
+                    }
+                }
+                // the bytes of value changes an update may send grow with the link (1500 at plain text's 25 KB/s)
+                DashRenderer.FrameBudgetBytes = (int)(DashRenderer.PlainFrameBudgetBytes * FxHostScreen.CompactRate / 25000); FrameHold.SetRate(FxHostScreen.CompactRate);
+                // build 11: the wheel shows what the screen has answered, so an update waits for the one before to be done
+                // and small ones that draw over themselves go as atoms (FxHostScreen.Mirror, FrameHold.Atoms)
+                FxLink.AfterQuery = null; FxLink.BeforeQuery = null;
+                if (build >= FxLink.ServiceBuild && (GateOverride ?? S.ScreenGate))
+                {
+                    screen.EnableMirror();
+                    var sc = screen;
+                    FxLink.BeforeQuery = () => { if (screen == sc) sc.SuspendMirror(); };
+                    FxLink.AfterQuery = _ => { if (screen == sc) sc.RearmMirror(); };
+                    WriteToken();
+                    if (screen.Mirror) FastLinkState += ", screen gate";
+                }
+                gateSince = 0;
+                SimHub.Logging.Current.Info("[FXProRpmSync] USB mode: screen link " + FastLinkState + $", paced at {FxHostScreen.CompactRate / 1000:0} KB/s of screen text");
+            }
+            catch (Exception ex)
+            {
+                FastLinkState = "off (" + ex.Message + ")";
+                SimHub.Logging.Current.Warn("[FXProRpmSync] USB mode: compact screen commands not started: " + ex.Message);
+            }
+        }
+
+        /// <summary>The screen answers a command that asks it to (the link works at its current speed).</summary>
+        private bool ScreenAnswers()
+        {
+            var c = conn; var sc = screen; var p = path;
+            // (the wheel's ring of replies takes no more once it's full, and nothing but us empties it)
+            var full = FxLink.Peek16(c, p, FxLink.RxHead);
+            if (full.HasValue) c.WriteRam(FxLink.RxTail, BitConverter.GetBytes((uint)full.Value));
+            var h0 = FxLink.Peek(c, p, FxLink.RxHead);
+            if (h0 == null) return false;
+            sc.Cmd("printh 5A"); sc.Flush();
+            var t = System.Diagnostics.Stopwatch.StartNew();
+            while (t.ElapsedMilliseconds < 400)
+            {
+                var h = FxLink.Peek(c, p, FxLink.RxHead);
+                if (h.HasValue && h.Value != h0.Value) return true;
+            }
+            return false;
+        }
+
+        // ---- a measured burst of drawing (the designer API's /api/wheel/stress), run on the USB thread
+        private sealed class StressRun { public double Seconds; public string Kind; public object Result; public readonly ManualResetEventSlim Done = new ManualResetEventSlim(); }
+        private volatile StressRun stress;
+
+        /// <summary>Draws flat out for `seconds` (kind "fills": a grid of small rectangles; "text": numbers) and reports what
+        /// went out, what the wheel skipped, what the screen complained about, and how long the screen took to catch up.</summary>
+        public object Stress(double seconds, string kind)
+        {
+            if (screen == null || conn == null) return new { error = "the plugin isn't holding the screen" };
+            var run = new StressRun { Seconds = Math.Max(1, Math.Min(30, seconds)), Kind = kind == "text" || kind == "picture" || kind == "present" || kind == "bigfill" || kind == "spaced" || kind == "queued" || kind == "atom" || kind == "texttime" || kind == "exec" ? kind : "fills" };
+            stress = run; Wake();
+            return run.Done.Wait(TimeSpan.FromSeconds(run.Seconds + (kind == "texttime" || kind == "queued" || kind == "exec" ? 240 : 30))) ? run.Result : new { error = "timed out" };
+        }
+
+        /// <summary>
+        /// What the screen itself takes for one thing, measured: a short burst of the same command (small enough for the
+        /// screen's 4 KB queue), then a command it answers; the time until the answer, less the same with nothing before
+        /// it, over the count. "picture": the biggest picture of the dash showing, from the RAM drive. "present": a held
+        /// frame (ref_stop, a small fill, ref_star). "bigfill": a 400 x 240 rectangle.
+        /// </summary>
+        /// <summary>Test: the raw pictures the "queued" measurement puts on the RAM drive stay there, drawn over their tiles (to look at).</summary>
+        internal static bool keepRaw;
+
+        private object TimeScreen(string kind)
+        {
+            // (the measurements pile commands up at the screen on purpose)
+            bool pace = FxHostScreen.PacePictures, gate = screen?.Mirror == true && kind != "exec";
+            FxHostScreen.PacePictures = false;
+            if (gate) screen.DisableMirror();
+            try { return TimeScreenCore(kind); }
+            finally { FxHostScreen.PacePictures = pace; if (gate) try { screen?.EnableMirror(); } catch { } }
+        }
+
+        private object TimeScreenCore(string kind)
+        {
+            var sc = screen; var c = conn; var p = path;
+            if (build < FxLink.Build) return new { error = "needs wheel patch build 10" };
+            double Answer()
+            {
+                var full = FxLink.Peek16(c, p, FxLink.RxHead);
+                if (full.HasValue) c.WriteRam(FxLink.RxTail, BitConverter.GetBytes((uint)full.Value));
+                var h0 = FxLink.Peek(c, p, FxLink.RxHead);
+                var t = System.Diagnostics.Stopwatch.StartNew();
+                sc.Cmd("printh 5A"); sc.Flush();
+                while (t.ElapsedMilliseconds < 6000)
+                {
+                    var h = FxLink.Peek(c, p, FxLink.RxHead);
+                    if (h.HasValue && h0.HasValue && h.Value != h0.Value) return t.Elapsed.TotalMilliseconds;
+                }
+                return -1;
+            }
+            Thread.Sleep(300);
+            if (kind == "spaced")
+            {
+                // One held frame at a time with a pause before each (as a dash sends them), against the same without the
+                // hold: what showing a frame costs when it isn't back to back with the last one. Many trials: the answer's
+                // own timing is coarse, the average isn't.
+                double With(bool held, int pauseMs)
+                {
+                    double sum = 0; int n = 0;
+                    for (int k = 0; k < 30; k++)
+                    {
+                        Thread.Sleep(pauseMs);
+                        if (held) sc.Cmd("ref_stop");
+                        sc.Cmd("fill 0,0,8,8," + (k % 2 == 0 ? 31 : 63488));
+                        if (held) sc.Cmd("ref_star");
+                        double a = Answer();
+                        if (a >= 0) { sum += a; n++; }
+                    }
+                    return n == 0 ? -1 : sum / n;
+                }
+                double bare40 = With(false, 40), held40 = With(true, 40), bare17 = With(false, 5), held17 = With(true, 5);
+                return new { kind, note = "ms from sending to the screen's answer, averaged over 30; held minus bare = what a held frame costs",
+                             bareAfter40ms = Math.Round(bare40, 1), heldAfter40ms = Math.Round(held40, 1), costAfter40ms = Math.Round(held40 - bare40, 1),
+                             bareAfter5ms = Math.Round(bare17, 1), heldAfter5ms = Math.Round(held17, 1), costAfter5ms = Math.Round(held17 - bare17, 1), linkSpeed = sc.LinkSpeed };
+            }
+            if (kind == "atom")
+            {
+                // `com_stop` / `com_star` (screen firmware FUN_000076AC, the hook that sees each command as it arrives):
+                // after com_stop the screen keeps what comes in its buffer without carrying it out, com_star lets it go
+                // on. Shown here: a command sent after com_stop isn't answered until com_star is.
+                double before = Answer();
+                if (before < 0) return new { error = "the screen doesn't answer" };
+                var full = FxLink.Peek16(c, p, FxLink.RxHead);
+                if (full.HasValue) c.WriteRam(FxLink.RxTail, BitConverter.GetBytes((uint)full.Value));
+                var h0 = FxLink.Peek(c, p, FxLink.RxHead);
+                sc.Cmd("com_stop"); sc.Cmd("printh 5A"); sc.Flush();
+                Thread.Sleep(500);
+                var h1 = FxLink.Peek(c, p, FxLink.RxHead);
+                bool paused = h0.HasValue && h1.HasValue && h0.Value == h1.Value;
+                var t = System.Diagnostics.Stopwatch.StartNew();
+                sc.Cmd("com_star"); sc.Flush();
+                double resumed = -1;
+                while (t.ElapsedMilliseconds < 3000)
+                {
+                    var h = FxLink.Peek(c, p, FxLink.RxHead);
+                    if (h.HasValue && h1.HasValue && h.Value != h1.Value) { resumed = t.Elapsed.TotalMilliseconds; break; }
+                }
+                int again = 0;
+                double after = -1;
+                for (; again < 4 && (after = Answer()) < 0; again++) { sc.Cmd("com_star"); sc.Flush(); Thread.Sleep(200); }
+                return new { kind, answersBeforeMs = Math.Round(before, 1), heldBackWhileStopped = paused, answeredAfterResumeMs = Math.Round(resumed, 1),
+                             answersAfterMs = Math.Round(after, 1), extraResumesSent = again, ok = paused && resumed >= 0 && after >= 0 };
+            }
+            if (kind == "exec")
+            {
+                // What the screen takes for a command, to a fraction of a ms (build 11): a batch is sent after `com_stop`,
+                // so all of it waits in the screen's buffer; `com_star` lets it go and `printh` behind it is answered when
+                // the batch is done. The wheel's count of answers is read every ~0.3 ms. Two batch sizes: the slope is one
+                // command, whatever letting go and answering cost by themselves.
+                if (!sc.Mirror) return new { error = "needs wheel patch build 11 with the screen gate on" };
+                bool Wait(int from, int ms)
+                {
+                    var t = System.Diagnostics.Stopwatch.StartNew();
+                    while (t.ElapsedMilliseconds < ms) if (((sc.AnswerCount() - from) & 0xFF) == 1) return true;
+                    return false;
+                }
+                double Batch(Func<int, string> cmd, int n)
+                {
+                    var times = new List<double>();
+                    for (int rep = 0; rep < 5; rep++)
+                    {
+                        // the screen idle and answering first
+                        int c0 = sc.AnswerCount();
+                        sc.Cmd("printh 5A"); sc.Flush();
+                        if (!Wait(c0, 1500)) return -1;
+                        Thread.Sleep(40);
+                        c0 = sc.AnswerCount();
+                        sc.Cmd("com_stop");
+                        for (int k = 0; k < n; k++) sc.Cmd(cmd(k));
+                        sc.Flush();
+                        Thread.Sleep(30);                               // (all of it at the screen)
+                        sc.Cmd("com_star"); sc.Cmd("printh 5A"); sc.Flush();
+                        var t = System.Diagnostics.Stopwatch.StartNew();
+                        bool ok = Wait(c0, 2500);
+                        double ms = t.Elapsed.TotalMilliseconds;
+                        if (!ok) { sc.Cmd("com_star"); sc.Flush(); Thread.Sleep(300); return -1; }
+                        times.Add(ms);
+                    }
+                    times.Sort();
+                    return times[times.Count / 2];
+                }
+                var files = ShownTiles?.Files.Where(f => ram.Has(f.Name)).OrderBy(f => f.R.Width * f.R.Height).ToList() ?? new List<ScreenTile>();
+                var samples = new List<(string Name, Func<int, string> Cmd, int Bytes)>
+                {
+                    ("fill 8x8", k => "fill 300,200,8,8," + (k % 2 == 0 ? "0" : "31"), 20),
+                    ("fill 2x85 (a bar's step)", k => "fill 300,200,2,85," + (k % 2 == 0 ? "0" : "31"), 21),
+                    ("fill 229x58", k => "fill 300,200,229,58," + (k % 2 == 0 ? "0" : "31"), 23),
+                    ("fill 400x240", k => "fill 200,120,400,240," + (k % 2 == 0 ? "0" : "31"), 25),
+                    ("text font 10 (16 px) 5 letters, 85x16 solid", k => "xstr 300,200,85,16,10,65535,0,0,1,1,\"" + (k % 2 == 0 ? "0.5%F" : "1.5%R") + "\"", 47),
+                    ("text font 60 (24 px) 8 letters, 120x24 solid", k => "xstr 300,200,120,24,60,65535,0,1,1,1,\"" + (k % 2 == 0 ? "LAST LAP" : "BEST LAP") + "\"", 50),
+                    ("text font 101 (32 px) 5 letters, 107x32 solid", k => "xstr 300,200,107,32,101,65535,0,0,1,1,\"" + (k % 2 == 0 ? "0.5%F" : "1.5%R") + "\"", 48),
+                    ("text font 101 (32 px) 5 letters, 107x32 no background", k => "xstr 300,200,107,32,101,65535,0,0,1,3,\"" + (k % 2 == 0 ? "0.5%F" : "1.5%R") + "\"", 48),
+                    ("text font 101 (32 px) 1 letter, 107x32 solid", k => "xstr 300,200,107,32,101,65535,0,0,1,1,\"" + (k % 2 == 0 ? "0" : "1") + "\"", 44),
+                    ("text font 63 (56 px) 3 letters, 126x56 solid", k => "xstr 300,200,126,56,63,65535,4365,0,1,1,\"" + (k % 2 == 0 ? "152" : "208") + "\"", 49),
+                    ("text font 73 (58 px) 8 letters, 229x58 solid", k => "xstr 300,200,229,58,73,65535,0,0,1,1,\"" + (k % 2 == 0 ? "0.23.950" : "1.48.117") + "\"", 53),
+                    ("text font 73 (58 px) 8 letters, 229x58 no background", k => "xstr 300,200,229,58,73,65535,0,0,1,3,\"" + (k % 2 == 0 ? "0.23.950" : "1.48.117") + "\"", 53),
+                    ("text font 102 (gear, 128 px) 1 letter, 130x130 solid", k => "xstr 300,200,130,130,102,65535,0,1,1,1,\"" + (k % 2 == 0 ? "4" : "5") + "\"", 46),
+                };
+                foreach (var tile in new[] { files.FirstOrDefault(), files.Count > 0 ? files[files.Count / 3] : null, files.Count > 0 ? files[files.Count * 2 / 3] : null, files.LastOrDefault() }.Where(f => f != null).Distinct())
+                {
+                    var tl = tile;
+                    samples.Add(($"picture {tl.R.Width}x{tl.R.Height} {(ScreenTiles.IsRawName(tl.Name) ? "raw" : "JPEG")} ({tl.Jpeg.Length} B)", k => ScreenTiles.Ramv(tl, 0, 0), 42));
+                }
+                var rows = new List<object>();
+                foreach (var sm in samples)
+                {
+                    // (at most ~2.2 KB waiting in the screen's 4 KB buffer)
+                    int many = Math.Min(48, 2200 / sm.Bytes), few = many / 4;
+                    double a = Batch(sm.Cmd, few), b = a < 0 ? -1 : Batch(sm.Cmd, many);
+                    if (a < 0 || b < 0) { rows.Add(new { what = sm.Name, error = "no answer" }); break; }
+                    rows.Add(new { what = sm.Name, few, many, msFew = Math.Round(a, 1), msMany = Math.Round(b, 1), msEach = Math.Round((b - a) / (many - few), 3) });
+                }
+                return new { kind, note = "ms each = (the big batch - the small one) / the difference in commands; medians of five", rows, linkSpeed = sc.LinkSpeed };
+            }
+            if (kind == "texttime")
+            {
+                // What the screen takes to draw a text, by font, box and background. In compact mode a text is a few bytes,
+                // so a burst arrives far faster than the screen draws it and waits in its buffer: the time to the answer
+                // of a command behind it is the drawing. Two burst sizes (the slope is one command's time), the median of
+                // five each (the answer's own timing is ~15 ms coarse).
+                double Burst(Func<int, string> cmd, int n)
+                {
+                    var times = new List<double>();
+                    for (int rep = 0; rep < 5; rep++)
+                    {
+                        Thread.Sleep(120);
+                        var t = System.Diagnostics.Stopwatch.StartNew();
+                        for (int k = 0; k < n; k++) sc.Cmd(cmd(k));
+                        sc.Flush();
+                        double sent = t.Elapsed.TotalMilliseconds;
+                        double a = Answer();
+                        if (a >= 0) times.Add(sent + a);
+                    }
+                    times.Sort();
+                    return times.Count == 0 ? -1 : times[times.Count / 2];
+                }
+                var samples = new (string Name, string Head, string[] Texts)[]
+                {
+                    ("fill 8x8", "fill 300,200,8,8,", new[] { "0", "31" }),
+                    ("fill 229x58", "fill 300,200,229,58,", new[] { "0", "31" }),
+                    ("font 10 (16 px) box 85x16 solid", "xstr 300,200,85,16,10,65535,0,0,1,1,", new[] { "0.5%F", "1.5%R" }),
+                    ("font 101 (32 px) box 107x32 solid", "xstr 300,200,107,32,101,65535,0,0,1,1,", new[] { "0.5%F", "1.5%R" }),
+                    ("font 101 (32 px) box 320x32 solid", "xstr 300,200,320,32,101,65535,0,0,1,1,", new[] { "0.5%F", "1.5%R" }),
+                    ("font 101 (32 px) box 107x32 no background", "xstr 300,200,107,32,101,65535,0,0,1,3,", new[] { "0.5%F", "1.5%R" }),
+                    ("font 63 (56 px) box 126x56 solid", "xstr 300,200,126,56,63,65535,4365,0,1,1,", new[] { "152", "208" }),
+                    ("font 63 (56 px) box 126x56 no background", "xstr 300,200,126,56,63,65535,4365,0,1,3,", new[] { "152", "208" }),
+                    ("font 73 (58 px) box 229x58 solid", "xstr 300,200,229,58,73,65535,0,0,1,1,", new[] { "0.23.950", "1.48.117" }),
+                    ("font 73 (58 px) box 229x58 no background", "xstr 300,200,229,58,73,65535,0,0,1,3,", new[] { "0.23.950", "1.48.117" }),
+                    ("font 73 (58 px) box 229x58 solid, 1 letter", "xstr 300,200,229,58,73,65535,0,0,1,1,", new[] { "0", "1" }),
+                    ("font 102 (gear, 128 px) box 130x130 solid", "xstr 300,200,130,130,102,65535,0,1,1,1,", new[] { "4", "5" }),
+                    ("font 102 (gear, 128 px) box 130x130 no background", "xstr 300,200,130,130,102,65535,0,1,1,3,", new[] { "4", "5" }),
+                };
+                var rows = new List<object>();
+                foreach (var sm in samples)
+                {
+                    bool fill = sm.Head.StartsWith("fill");
+                    string Make(int k) => sm.Head + (fill ? sm.Texts[k % 2] : "\"" + sm.Texts[k % 2] + "\"");
+                    double few = Burst(Make, 10), many = Burst(Make, 50);
+                    rows.Add(new { what = sm.Name, ms10 = Math.Round(few), ms50 = Math.Round(many), msEach = Math.Round((many - few) / 40, 2) });
+                }
+                return new { kind, note = "ms each = (burst of 50 - burst of 10) / 40, medians of five", rows, linkSpeed = sc.LinkSpeed };
+            }
+            if (kind == "queued")
+            {
+                // What the screen takes for a picture by itself, small ones too. Sent one after the other they come
+                // slower than the screen draws them (one a USB report), so the time measured would be the sending. Here
+                // the screen is kept busy first (held frames: 15 ms each), the pictures pile up in its command buffer
+                // meanwhile, and it then draws them back to back: the time to its answer, less the same without
+                // pictures, over the count.
+                var files = ShownTiles?.Files.Where(f => ram.Has(f.Name)).OrderBy(f => f.R.Width * f.R.Height).ToList();
+                if (files == null || files.Count == 0) return new { error = "the dash showing has no picture on the screen's RAM drive" };
+                double Run(ScreenTile tile, int n, int blocks)
+                {
+                    double best = double.MaxValue;
+                    for (int rep = 0; rep < 4; rep++)
+                    {
+                        Thread.Sleep(200);
+                        var t = System.Diagnostics.Stopwatch.StartNew();
+                        for (int k = 0; k < blocks; k++) { sc.Cmd("ref_stop"); sc.Cmd("fill 0,0,8,8," + (k % 2 == 0 ? 31 : 63488)); sc.Cmd("ref_star"); }
+                        for (int k = 0; k < n; k++) sc.Cmd(ScreenTiles.Ramv(tile, 0, 0));
+                        sc.Flush();
+                        double sent = t.Elapsed.TotalMilliseconds;
+                        double a = Answer();
+                        if (a >= 0) best = Math.Min(best, sent + a);
+                    }
+                    return best;
+                }
+                var rows = new List<object>();
+                foreach (var tile in new[] { files[0], files[files.Count / 4], files[files.Count / 2], files[files.Count - 1] }.Distinct())
+                {
+                    int px = tile.R.Width * tile.R.Height;
+                    // (the screen's buffer is 4 KB: ~40 bytes a picture; a big picture takes long enough with few)
+                    int n = px > 12000 ? 24 : 70, blocks = 14;
+                    double with = Run(tile, n, blocks), without = Run(tile, 0, blocks);
+                    rows.Add(new { picture = $"{tile.R.Width}x{tile.R.Height}", bytes = tile.Jpeg.Length, count = n, withMs = Math.Round(with), withoutMs = Math.Round(without),
+                                   msEach = Math.Round((with - without) / n, 2), microsecondsPerPixel = Math.Round((with - without) / n * 1000 / px, 3) });
+                }
+                // the same pictures as raw pixels in the screen's own container (ScreenTiles.RawPicture): no JPEG to decode
+                var keep = new HashSet<string>(ShownTiles.Files.Select(f => f.Name));
+                var raws = new List<object>();
+                foreach (var tile in new[] { files[0], files[files.Count / 4], files[files.Count / 2] }.Distinct().Where(f => f.R.Width * f.R.Height <= 20000))
+                {
+                    var raw = ScreenTiles.RawPicture(tile);
+                    if (raw == null) continue;
+                    bool ok = false;
+                    Held(() => { ok = ram.Upload(sc, raw, keep, lastDash); ram.Unstick(sc, raw.Name); });
+                    if (!ok) { raws.Add(new { picture = $"{tile.R.Width}x{tile.R.Height}", error = "no room on the RAM drive" }); continue; }
+                    Thread.Sleep(300);
+                    int px = tile.R.Width * tile.R.Height, n = 70, blocks = 14;
+                    double with = Run(raw, n, blocks), without = Run(raw, 0, blocks);
+                    raws.Add(new { picture = $"{tile.R.Width}x{tile.R.Height}", bytes = raw.Jpeg.Length, count = n, withMs = Math.Round(with), withoutMs = Math.Round(without),
+                                   msEach = Math.Round((with - without) / n, 2), microsecondsPerPixel = Math.Round((with - without) / n * 1000 / px, 3) });
+                    if (!keepRaw) Held(() => ram.Delete(sc, raw.Name));
+                }
+                return new { kind, note = "pictures queued behind held frames, drawn back to back", rows, raw = raws, linkSpeed = sc.LinkSpeed };
+            }
+            double idle = (Answer() + Answer() + Answer()) / 3;   // what asking costs by itself
+            int count; int pixels = 0; string what; var cmds = new List<string>();
+            if (kind == "picture")
+            {
+                var tile = ShownTiles?.Files.OrderByDescending(f => f.R.Width * f.R.Height).FirstOrDefault();
+                if (tile == null || !ram.Has(tile.Name)) return new { error = "the dash showing has no picture on the screen's RAM drive" };
+                count = 40; pixels = tile.R.Width * tile.R.Height; what = $"picture {tile.R.Width}x{tile.R.Height} ({tile.Jpeg.Length} B)";
+                for (int k = 0; k < count; k++) cmds.Add(ScreenTiles.Ramv(tile, 0, 0));
+            }
+            else if (kind == "bigfill")
+            {
+                count = 60; pixels = 400 * 240; what = "fill 400x240";
+                for (int k = 0; k < count; k++) cmds.Add("fill 200,120,400,240," + (k % 2 == 0 ? 31 : 63488));
+            }
+            else
+            {
+                count = 40; what = "held frame (ref_stop, fill 8x8, ref_star)";
+                for (int k = 0; k < count; k++) { cmds.Add("ref_stop"); cmds.Add("fill 0,0,8,8," + (k % 2 == 0 ? 31 : 63488)); cmds.Add("ref_star"); }
+            }
+            var runs = new List<double>();
+            for (int rep = 0; rep < 3; rep++)
+            {
+                var t = System.Diagnostics.Stopwatch.StartNew();
+                foreach (var cmd in cmds) sc.Cmd(cmd);
+                sc.Flush();
+                double sentMs = t.Elapsed.TotalMilliseconds;
+                double a = Answer();
+                if (a < 0) return new { error = "the screen didn't answer after the burst", what };
+                // from the burst's first byte to the answer, less what an answer takes with nothing before it
+                runs.Add(sentMs + a - idle);
+                Thread.Sleep(300);
+            }
+            double ms = runs.Min() / count;
+            return new { kind, what, count, burstsMs = runs.Select(x => Math.Round(x)).ToArray(), idleAnswerMs = Math.Round(idle, 1), msEach = Math.Round(ms, 2),
+                         microsecondsPerPixel = pixels > 0 ? (double?)Math.Round(ms * 1000 / pixels, 3) : null, linkSpeed = sc.LinkSpeed };
+        }
+
+        private void RunStress(StressRun run)
+        {
+            var sc = screen; var c = conn; var p = path;
+            try
+            {
+                if ((pendingTiles?.Count ?? 0) > 0 || (backgroundTiles?.Count ?? 0) > 0) { run.Result = new { error = "pictures are going up to the screen" }; return; }
+                bool readBack = build >= FxLink.Build;
+                if (run.Kind == "picture" || run.Kind == "present" || run.Kind == "bigfill" || run.Kind == "spaced" || run.Kind == "queued" || run.Kind == "atom" || run.Kind == "texttime" || run.Kind == "exec") { run.Result = TimeScreen(run.Kind); lastDash = -1; screenKey = null; return; }
+                uint skipped0 = readBack ? FxLink.Peek32(c, p, FxLink.DroppedAt) ?? 0 : 0;
+                if (readBack) { var h = FxLink.Peek16(c, p, FxLink.RxHead); if (h.HasValue) c.WriteRam(FxLink.RxTail, BitConverter.GetBytes((uint)h.Value)); }
+                long usb0 = sc.Bytes, text0 = sc.TextBytes; long cmds = 0;
+                var t = System.Diagnostics.Stopwatch.StartNew();
+                var ci = System.Globalization.CultureInfo.InvariantCulture;
+                int pass = 0;
+                int[] colours = { 63488, 2016, 31, 65504, 63519, 2047, 65535 };
+                while (t.Elapsed.TotalSeconds < run.Seconds)
+                {
+                    int colour = colours[pass % colours.Length];
+                    if (run.Kind == "fills")
+                        for (int y = 0; y < 10 && t.Elapsed.TotalSeconds < run.Seconds; y++)
+                            for (int x = 0; x < 16; x++) { sc.Cmd(string.Format(ci, "fill {0},{1},48,44,{2}", x * 50, y * 48, colour)); cmds++; }
+                    else
+                        for (int y = 0; y < 8 && t.Elapsed.TotalSeconds < run.Seconds; y++)
+                            for (int x = 0; x < 6; x++) { sc.Cmd(string.Format(ci, "xstr {0},{1},128,56,4,{2},0,1,1,1,\"{3}\"", x * 132, y * 58, colour, (pass * 37 + x * 7 + y) % 1000)); cmds++; }
+                    pass++;
+                }
+                // the last pass whole, in white: what the screen must show when it lost nothing
+                if (run.Kind == "fills") for (int y = 0; y < 10; y++) for (int x = 0; x < 16; x++) { sc.Cmd(string.Format(ci, "fill {0},{1},48,44,65535", x * 50, y * 48)); cmds++; }
+                sc.Flush();
+                double sent = t.Elapsed.TotalSeconds;
+                long usb = sc.Bytes - usb0, text = sc.TextBytes - text0;
+                // how far behind the screen is: a command it answers, sent last
+                double? catchUpMs = null; string said = null; uint? skipped = null; int? waiting = null;
+                if (readBack)
+                {
+                    int? tail = FxLink.Peek16(c, p, FxLink.TxTail), head = FxLink.Peek16(c, p, FxLink.TxHead);
+                    if (tail.HasValue && head.HasValue) waiting = (head.Value + FxLink.TxSize - tail.Value) % FxLink.TxSize;
+                    var h0 = FxLink.Peek(c, p, FxLink.RxHead);
+                    var pt = System.Diagnostics.Stopwatch.StartNew();
+                    sc.Cmd("printh 5A"); sc.Flush();
+                    while (pt.ElapsedMilliseconds < 4000)
+                    {
+                        var h = FxLink.Peek(c, p, FxLink.RxHead);
+                        if (h.HasValue && h0.HasValue && h.Value != h0.Value) { catchUpMs = Math.Round(pt.Elapsed.TotalMilliseconds); break; }
+                    }
+                    Thread.Sleep(100);
+                    int? rxHead = FxLink.Peek16(c, p, FxLink.RxHead), rxTail = FxLink.Peek16(c, p, FxLink.RxTail);
+                    if (rxHead.HasValue && rxTail.HasValue)
+                    {
+                        int n = (rxHead.Value + 512 - rxTail.Value) % 512;
+                        var bytes = new List<string>();
+                        for (int k = Math.Max(0, n - 16); k < n; k++) { var b = FxLink.Peek(c, p, FxLink.RxRing + (uint)((rxTail.Value + k) % 512)); bytes.Add(b.HasValue ? b.Value.ToString("X2") : "??"); }
+                        said = n + " bytes: " + string.Join(" ", bytes);
+                        c.WriteRam(FxLink.RxTail, BitConverter.GetBytes((uint)rxHead.Value));
+                    }
+                    skipped = (FxLink.Peek32(c, p, FxLink.DroppedAt) ?? skipped0) - skipped0;
+                }
+                run.Result = new
+                {
+                    kind = run.Kind, compact = sc.Compact, linkSpeed = sc.LinkSpeed, compactRate = FxHostScreen.CompactRate, seconds = Math.Round(sent, 2), commands = cmds,
+                    commandsPerSecond = Math.Round(cmds / sent), textBytesPerSecond = Math.Round(text / sent), usbBytesPerSecond = Math.Round(usb / sent),
+                    wheelSkipped = skipped, wheelQueueAtEnd = waiting, screenCatchUpMs = catchUpMs, screenSaid = said,
+                };
+                // the dash back as it was
+                lastDash = -1; screenKey = null;
+            }
+            catch (Exception ex) { run.Result = new { error = ex.Message }; }
+            finally { run.Done.Set(); }
+        }
+
+        /// <summary>
+        /// The link to the screen, for the designer API: the wheel's counters and what the screen answered. `compact`:
+        /// switch compact mode (true only works when the expander read back intact). `probe`: sends a command the screen
+        /// answers with one byte and times the answer (how far the screen is behind what was sent).
+        /// </summary>
+        /// <summary>
+        /// What the screen says it is (`connect`), or null when it can't be asked: the wheel needs patch build 10 or later
+        /// and an open session (USB mode showing a dash or the screensaver), with no pictures going up.
+        /// </summary>
+        public ScreenIdentity AskScreenIdentity()
+        {
+            var c = conn; var sc = screen; var p = path;
+            if (c == null || sc == null || p == null || build < FxLink.Build) return null;
+            if ((pendingTiles?.Count ?? 0) > 0 || (backgroundTiles?.Count ?? 0) > 0) return null;
+            try
+            {
+                using (FxLink.Batch(c))
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    uint? from = FxLink.Peek32(c, p, FxLink.RxHead);
+                    if (!from.HasValue || from.Value >= 512) return null;
+                    sc.Cmd("connect"); sc.Flush();
+                    Thread.Sleep(300);
+                    uint to = FxLink.Peek32(c, p, FxLink.RxHead) ?? from.Value;
+                    var text = new System.Text.StringBuilder();
+                    for (uint k = from.Value; k != to && text.Length < 200; k = (k + 1) % 512)
+                    {
+                        var b = FxLink.Peek(c, p, FxLink.RxRing + k);
+                        if (b.HasValue && b.Value >= 32 && b.Value < 127) text.Append((char)b.Value);
+                    }
+                    var id = ScreenIdentity.Parse(text.ToString());
+                    if (id != null) return id;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public object LinkInfo(bool? compact = null, bool probe = false, bool identify = false, int? speed = null)
+        {
+            var c = conn; var sc = screen; var p = path;
+            if (c == null || p == null) return new { error = "the wheel isn't open (USB mode must be showing something)" };
+            if (build < FxLink.Build) return new { build = (int)build, fastLink = FastLinkState, note = "read-back and compact commands need wheel patch build 10" };
+            if (compact == false && sc != null) { sc.DisableCompact(); FastLinkState = "off (switched off for now)"; }
+            if (compact == true && sc != null && expanderIntact == true) { sc.EnableCompact(); FastLinkState = "compact"; }
+            if (speed.HasValue && sc != null) sc.SetLinkSpeed(speed.Value);
+            double? probeMs = null;
+            // (a command sent while a picture is going up would land in the middle of its file)
+            if ((probe || identify) && ((pendingTiles?.Count ?? 0) > 0 || (backgroundTiles?.Count ?? 0) > 0))
+                return new { build = (int)build, fastLink = FastLinkState, note = "pictures are going up to the screen: ask again when they're done" };
+            using (FxLink.Batch(c)) return LinkInfoCore(c, sc, p, probe, identify);
+        }
+
+        private object LinkInfoCore(FxConnection c, FxHostScreen sc, string p, bool probe, bool identify)
+        {
+            double? probeMs = null;
+            uint? head0 = FxLink.Peek32(c, p, FxLink.RxHead);
+            if (probe && sc != null && head0.HasValue)
+            {
+                var t = System.Diagnostics.Stopwatch.StartNew();
+                sc.Cmd("printh 5A"); sc.Flush();
+                while (t.ElapsedMilliseconds < 1500)
+                {
+                    var h = FxLink.Peek(c, p, FxLink.RxHead);
+                    if (h.HasValue && h.Value != (byte)head0.Value) { probeMs = t.Elapsed.TotalMilliseconds; break; }
+                }
+            }
+            // `identify`: the screen says what it is. TJC screens answer `connect` with "comok <touch>,<address>,<model>,
+            // <firmware version>,<MCU code>,<serial>,<flash size>": the model and firmware a screen image must match.
+            string identity = null;
+            ScreenIdentity asked = identify ? AskScreenIdentity() : null;
+            if (false)
+            {
+                uint from = FxLink.Peek32(c, p, FxLink.RxHead) ?? head0.Value;
+                sc.Cmd("connect"); sc.Flush();
+                Thread.Sleep(250);
+                uint to = FxLink.Peek32(c, p, FxLink.RxHead) ?? from;
+                var text = new System.Text.StringBuilder();
+                for (uint k = from; k != to && text.Length < 160; k = (k + 1) % 512)
+                {
+                    var b = FxLink.Peek(c, p, FxLink.RxRing + k);
+                    if (b.HasValue && b.Value >= 32 && b.Value < 127) text.Append((char)b.Value);
+                }
+                identity = text.Length > 0 ? text.ToString() : "(no answer)";
+            }
+            uint? head = FxLink.Peek32(c, p, FxLink.RxHead), tail = FxLink.Peek32(c, p, FxLink.RxTail);
+            // (the tail first: both move while they're read, and this way the figure errs on the high side)
+            int? txTail = FxLink.Peek16(c, p, FxLink.TxTail), txHead = FxLink.Peek16(c, p, FxLink.TxHead);
+            // what the screen said since last time (at most the last 24 bytes), then the ring emptied: the stock app never
+            // reads it, and a full ring takes no more
+            var said = new List<string>(); int saidBytes = 0;
+            if (head.HasValue && tail.HasValue && head.Value < 512 && tail.Value < 512)
+            {
+                int n = (int)((head.Value + 512 - tail.Value) % 512); saidBytes = n;
+                for (int k = Math.Max(0, n - 24); k < n; k++)
+                {
+                    var b = FxLink.Peek(c, p, FxLink.RxRing + (uint)((tail.Value + k) % 512));
+                    said.Add(b.HasValue ? b.Value.ToString("X2") : "??");
+                }
+                if (n > 0) c.WriteRam(FxLink.RxTail, BitConverter.GetBytes(head.Value));
+                // (build 11's service keeps the ring empty: the last bytes behind its head, as they still stand there)
+                if (n == 0 && sc?.Mirror == true)
+                    for (int k = 32; k >= 1; k--)
+                    {
+                        var b = FxLink.Peek(c, p, FxLink.RxRing + (uint)((head.Value + 512 - k) % 512));
+                        said.Add(b.HasValue ? b.Value.ToString("X2") : "??");
+                    }
+            }
+            return new
+            {
+                build = (int)build, fastLink = FastLinkState, expanderIntact,
+                compactRate = FxHostScreen.CompactRate, linkSpeed = sc?.LinkSpeed,
+                commandsExpanded = FxLink.Peek32(c, p, FxLink.ExpandedAt), commandsSkipped = FxLink.Peek32(c, p, FxLink.DroppedAt),
+                uartWaiting = txHead.HasValue && txTail.HasValue ? (int?)((txHead.Value + FxLink.TxSize - txTail.Value) % FxLink.TxSize) : null,
+                screenSaid = string.Join(" ", said), screenSaidBytes = saidBytes, probeMs, screenIdentity = identity,
+                screen = asked?.ToString(),
+                headerWouldBeRefused = asked == null ? null : ScreenImage.ForWheelApp(WheelVersion).FirstOrDefault()?.Mismatch(asked),
+                usbBytes = sc?.Bytes, textBytes = sc?.TextBytes,
+                screenGate = sc?.Mirror, markersAnswered = sc?.MarkersAnswered, framesWaited = sc?.FramesWaited, resyncs = sc?.Resyncs, atomsSent = FrameHold.AtomFrames,
+                statusReads = sc?.GateReads, statusReadMs = sc == null ? (double?)null : Math.Round(sc.GateReadMs, 2), dashRate = DashRate, dashUpdates = dashUpdates,
+            };
+        }
         private int buildTries;
 
         /// <summary>The patch build the wheel reported (7+), 0 if it doesn't report one (stock or builds 4-6), null = unknown.</summary>
@@ -1085,7 +1844,7 @@ namespace User.FXProRpmSync
             conn = new FxConnection(path);
             sentBrightness = -1; // sent with the first settings pass
             // our token in the marker word (echoed by the status report): still there next time = the wheel kept power
-            if (S.ScreenRamDrive) try { conn.WriteRam(FxUsb.MarkerWord, BitConverter.GetBytes((uint)ram.Token())); } catch { }
+            if (S.ScreenRamDrive) WriteToken();
             // Wheel app build 8: where the dash button reports (CTRL+0x168), whether the upper paddles are sent
             // (CTRL+0x169 bit 0) and as which buttons (CTRL+0x16A/0x16B), as outputs 0-39 (build 9: 0-47, buttons
             // 41-48 being its own); written before the button mode that enables them. Unused RAM on older builds.
@@ -1219,8 +1978,9 @@ namespace User.FXProRpmSync
                     // gaps in long bursts for the wheel's button reports (paddle shifts): see FxHostScreen.ReportGapMs
                     LastReport = () => plugin.Buttons is WheelButtons b && b.Found ? b.LastReportTicks : 0,
                 };
-                screen.Take();
+                screen.Take(endHold: true);
                 shownPage = null;
+                StartFastLink();
             }
 
             if (key == "sleep" || key == "screenoff")
@@ -1266,9 +2026,12 @@ namespace User.FXProRpmSync
             var room = DashRenderer.Room(dash);
             int padL = pd != null ? previewLeft : s.PadLeft, padT = pd != null ? previewTop : s.PadTop;
             renderer = new DashRenderer(screen, dash, Math.Min(Math.Max(0, padL), room.Right), Math.Min(Math.Max(0, padT), room.Down));
-            dashProps = dash.Bindings.Where(b => b.StartsWith("prop:", StringComparison.OrdinalIgnoreCase) || SimHubFormulas.IsFormula(b)).ToArray();
-            UpdateProps();
+            UpdateDashProps();
             ScriptsFolder = dash.ScriptsFolder;
+            FormulaBudgetMs = dash.PagedBindings ? 6 : 0;
+            dashIsSaver = item != null;
+            DashRate = rateWanted = RateFor(dash, demoOn || frameTesting || item != null); // (screensavers too: 60 unless they or the user say otherwise)
+            rateFrames = rateLate = rateStrikes = 0; rateWindowAt = 0; rateLowered = false;
             DashProblems = renderer.Check();
             loadingTitle = dash.Name;
             // a picture screensaver is drawn from the RAM like a dash (all its colours: with rectangles it was a few), the
@@ -1474,12 +2237,78 @@ namespace User.FXProRpmSync
             if (model.HasScreen && s.ScreenOff && !sleeping) Detail += " Screen off (the lights keep running).";
 
             frameS = s; frameV = v; frameSource = source; frameTesting = testing; frameSleeping = sleeping;
+            var stressNow = stress;
+            if (stressNow != null) { stress = null; RunStress(stressNow); }
             FeedWheelDash(now, demoOn || testing);
             SendLeds(now);
             ApplyPageSteps(s);
-            if (renderer != null && pendingTiles == null && now - lastDash >= 0.1)
+            // (a 60 fps dash: on a fixed 1/60 s grid, and an update that comes late is left out, not caught up)
+            double period = 1.0 / Math.Max(10, DashRate);
+            bool due = renderer != null && pendingTiles == null && now - lastDash >= period - 0.0015;
+            // The screen isn't done with the last update yet (build 11, FxHostScreen.ScreenCaughtUp): this one waits, so
+            // the screen is never sent more than an update ahead. (Left out long enough, frames count as late, and a
+            // dash that keeps doing it goes to 30 below.) No answer for two seconds: the gate is switched off rather
+            // than the dash left standing.
+            if (due && screen?.Mirror == true && !screen.ScreenCaughtUp())
             {
-                lastDash = now;
+                due = false;
+                if (gateSince == 0) gateSince = now;
+                else if (now - gateSince > 2)
+                {
+                    SimHub.Logging.Current.Warn("[FXProRpmSync] USB mode: the screen hasn't answered for 2 s: going on without waiting for it (no atoms); trying again in 10 s");
+                    try
+                    {
+                        // what the wheel says about it: is its mode still on, where its count stands, the last the screen said
+                        var gc = conn; var gp = path; double gap = screen.MaxGapMs; int longGaps = screen.LongGaps; int cnt = screen.AnswerCount();
+                        string mode = "?", said = "?";
+                        using (FxLink.Batch(gc))
+                        {
+                            var m = FxLink.Peek(gc, gp, FxLink.MirrorAt); var h = FxLink.Peek16(gc, gp, FxLink.RxHead); var tl = FxLink.Peek16(gc, gp, FxLink.RxTail);
+                            mode = (m.HasValue ? m.Value.ToString("X8") : "none") + $" head {h} tail {tl}";
+                        }
+                        SimHub.Logging.Current.Info($"[FXProRpmSync] USB mode gate trace: count {cnt}, wheel mode {mode}, longest pause between screen packets {gap:0} ms ({longGaps} over 900 ms), markers answered {screen.MarkersAnswered}, resyncs {screen.Resyncs}");
+                        screen.MaxGapMs = 0;
+                    }
+                    catch (Exception ex) { SimHub.Logging.Current.Info("[FXProRpmSync] USB mode gate trace failed: " + ex.Message); }
+                    screen.BarAtoms();
+                    screen.DisableMirror();
+                    gateSince = 0; gateRetryAt = now + 10;
+                    // (three times running: the screen has stopped taking commands; only a power cycle brings it back)
+                    if (++gateTimeouts >= 3 && !screenStuckLogged)
+                    {
+                        screenStuckLogged = true;
+                        SimHub.Logging.Current.Error("[FXProRpmSync] USB mode: the wheel's screen has stopped answering. Power cycle the wheel (base off and USB unplugged for 5 seconds).");
+                    }
+                }
+            }
+            else if (due) { gateSince = 0; if (screen?.Mirror == true && screen.MarkersAnswered > gateMarkers) { gateMarkers = screen.MarkersAnswered; gateTimeouts = 0; } }
+            // (the gate back on after it was given up: one missed answer shouldn't cost the whole session)
+            if (gateRetryAt > 0 && now >= gateRetryAt && screen != null && !screen.Mirror && build >= FxLink.ServiceBuild && (GateOverride ?? s.ScreenGate) && expanderIntact == true)
+            {
+                gateRetryAt = 0;
+                try { screen.EnableMirror(); } catch { }
+            }
+            if (due)
+            {
+                // A dash that can't keep its rate (updates that take the link or the screen longer than a frame, so
+                // frames are left out) looks worse than the same dash at a steady half of it: 60 goes to 30 when more
+                // than a sixth of the frames were left out in each of two 3 s stretches. Until the dash changes.
+                if (DashRate > 30)
+                {
+                    rateFrames++;
+                    if (now - lastDash >= 2 * period) rateLate += Math.Min(10, (int)((now - lastDash) / period) - 1);
+                    if (now - rateWindowAt >= 3)
+                    {
+                        rateStrikes = rateWindowAt > 0 && rateLate * 6 > rateFrames + rateLate ? rateStrikes + 1 : 0;
+                        rateWindowAt = now; rateLate = rateFrames = 0;
+                        if (rateStrikes >= 2 && s.AutoFrameRate)
+                        {
+                            SimHub.Logging.Current.Info($"[FXProRpmSync] USB mode: this dash can't keep {DashRate} updates a second here: showing it at 30");
+                            DashRate = 30; rateStrikes = 0; rateLowered = true;
+                        }
+                    }
+                }
+                lastDash = now - lastDash < 2 * period ? lastDash + period : now;   // (on a fixed grid at every rate: counted from `now` each time, 10 a second came out as 9)
                 v.Page = page;
                 for (int set = 1; set < DashPages.MaxSets; set++) v.SetPage(set, setPages[set - 1]);
                 var force = previewDash != null ? previewForce : null;
@@ -1489,8 +2318,25 @@ namespace User.FXProRpmSync
                 var took = System.Diagnostics.Stopwatch.StartNew();
                 var drew = new Dictionary<DashElement, int>();
                 renderer.DrawCounts = drew;
+                screen?.WantMarker();
+                double probeModel0 = screen?.ModelSeconds ?? 0; long probeCmds0 = screen?.Commands ?? 0;
                 renderer.Update(v, now);
                 renderer.DrawCounts = null;
+                dashUpdates++; DashUpdatesTotal++; DashRateNow = DashRate;
+                screen?.SendMarker();
+                // diagnostics (`/api/wheel/frames?probe=1`): wait here for the screen's answer and note how long the update
+                // took it, next to what the model says for the same commands
+                if (GateProbe && screen?.Mirror == true)
+                {
+                    double model = (screen.ModelSeconds - probeModel0) * 1000; long cmds = screen.Commands - probeCmds0;
+                    if (cmds > 0)
+                    {
+                        while (took.Elapsed.TotalMilliseconds < 400 && !screen.ScreenCaughtUp()) { }
+                        double real = took.Elapsed.TotalMilliseconds;
+                        ProbeUpdates++; ProbeRealMs += real; ProbeModelMs += model; ProbeCommands += cmds;
+                        if (real > 14) { ProbeSlow++; ProbeSlowRealMs += real; ProbeSlowModelMs += model; }
+                    }
+                }
                 // a slow update (what the screen takes over half a second for) in the log, with what it drew: the wheel's
                 // hiccups are hard to see anywhere else
                 long sent = (screen?.Bytes ?? 0) - bytes0;
@@ -1530,7 +2376,25 @@ namespace User.FXProRpmSync
         private void PrepareTiles(bool realDash)
         {
             pendingTiles = null; loadingTotal = 0; loadingKeep = null; backgroundTiles = null; backgroundTotal = 0;
-            if (!S.ScreenRamDrive || model != WheelModel.FxPro || renderer == null || !realDash) { RamStatus = null; return; }
+            if (!S.ScreenRamDrive || model != WheelModel.FxPro || renderer == null) { RamStatus = null; return; }
+            if (!realDash)
+            {
+                // A screensaver that needs no pictures itself (the clock): the rotation's pictures go up now, behind the
+                // loading screen, as they do with a picture screensaver. Without this they only went up once the first
+                // dash showed, in the background while driving.
+                RamStatus = null;
+                double t0 = clock.Elapsed.TotalSeconds;
+                WriteToken();
+                var keepAll = new HashSet<string>();
+                var rotation = RotationFiles(keepAll, 0, t0, 0);
+                if (rotation.Count > 0)
+                {
+                    loadingKeep = keepAll; loadingTitle = "Your dashes";
+                    pendingTiles = rotation; loadingTotal = rotation.Count; loadStart = t0;
+                    RamStatus = $"Loading your dashes' pictures into the screen ({rotation.Count} to go)...";
+                }
+                return;
+            }
             // a dash whose pictures can't all be on the drive at once (a big photo): the upload would push everything else
             // out and still fail, so it's drawn with rectangles from the start
             bool fits = DashRam.Bytes(new[] { dash }) <= ScreenRam.Budget;
@@ -1548,7 +2412,7 @@ namespace User.FXProRpmSync
             }
             // our token in the marker word (also when the drive was just switched on): it tells a later reconnect that
             // the wheel kept power
-            try { conn?.WriteRam(FxUsb.MarkerWord, BitConverter.GetBytes((uint)ram.Token())); } catch { }
+            WriteToken();
             var tiles = renderer.EnableTiles();
             var files = tiles.Files.ToList();
             double now = clock.Elapsed.TotalSeconds;
@@ -1694,8 +2558,9 @@ namespace User.FXProRpmSync
         {
             screen.Cmd("ref_stop");
             screen.Flush();
+            FrameHold.Outer++; // (the dash drawn inside doesn't show its own frames: ref_star isn't counted by the screen)
             try { draw(); }
-            finally { try { screen.Cmd("ref_star"); screen.Flush(); } catch { } }
+            finally { FrameHold.Outer--; try { screen.Cmd("ref_star"); screen.Flush(); } catch { } }
         }
 
         private readonly Thread rearmThread;
@@ -1788,7 +2653,7 @@ namespace User.FXProRpmSync
             if (ramClear) { ramClear = false; ClearRam(); return; }
             var shown = ShownTiles;
             if (pendingTiles == null) { UploadBackground(now); return; } // also while the dash shown is drawn without the RAM
-            if (shown == null) return;
+            if (shown == null && loadingKeep == null) return;   // (nothing of its own to show from RAM, and no rotation loading)
             // several files a frame (up to ~0.5 s; the lights keep going through the screen's pacing), the loading
             // screen redrawn after each (the screen repaints its page when a file arrives)
             var budget = System.Diagnostics.Stopwatch.StartNew();
@@ -1823,6 +2688,15 @@ namespace User.FXProRpmSync
             nextBackground = clock.Elapsed.TotalSeconds + 1;
             plugin.SaveSettings(); // the file list, so a SimHub restart knows what the screen has
             string what = renderer != null ? "dash" : "screensaver";
+            if (shown == null)
+            {
+                // only the rotation was loaded (the screensaver showing needs no pictures)
+                RamStatus = $"Your dashes' pictures are in the screen's RAM ({ram.Used / 1024} KB in use).";
+                SimHub.Logging.Current.Info($"[FXProRpmSync] USB mode: rotation preloaded behind the loading screen ({loaded} files in {clock.Elapsed.TotalSeconds - loadStart:0.0} s); " +
+                    $"{ram.Evicted} files evicted to make room; drive {ram.Used / 1024} KB in {ram.Count} files");
+                ram.Evicted = 0; loadingKeep = null;
+                return;
+            }
             RamStatus = $"The {what} drawn from the screen's RAM ({shown.Bytes / 1024} KB; {ram.Used / 1024} KB in use).";
             SimHub.Logging.Current.Info($"[FXProRpmSync] USB mode: {what} tiles on the screen ({shown.FileCount} files, {shown.Bytes / 1024} KB); " +
                 $"loaded {loaded} files in {clock.Elapsed.TotalSeconds - loadStart:0.0} s (waits {ScreenRam.ArmMs}/{ScreenRam.PacketMs}/{ScreenRam.DoneMs} ms); " +

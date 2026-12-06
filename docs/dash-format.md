@@ -37,6 +37,8 @@ The machine-readable version of this page: `fxdash schema` or `GET /api/schema`.
   "Images": { "logo@120x40": "<base64 PNG>" },   // only for image elements
   "Source": "SimHub dash ...",   // set by the importer
   "ScriptsFolder": "...",        // JavaScript helpers for js: bindings (imports)
+  "PagedBindings": true,         // only the formulas of the pages shown are read (default: all, 10 times a second)
+  "FrameRate": 60,               // updates a second: 60 (default), 30, 15 or 10 (see "Frame rate")
   "Pages": ["Tyres", "Delta"],   // optional: pages the driver flips through (see Pages)
   "PageSets": [ { "Name": "Laptimes", "Pages": ["Last", "Best"] } ]   // optional: more sets of pages (see Pages)
 }
@@ -59,7 +61,7 @@ Every element: `Type`, `Name` (shown in messages and the designer), `X`, `Y`, `W
 | `image` | picture | `Image` (key in `Images`: base64 PNG or JPEG; any format the system reads works, a GIF gives its first frame, the screen draws stills), `MaxColors` (2-64, default 8; fewer = faster), `Block` (1-16, default 1: pixel size, bigger = faster). With the screen's RAM drive on (and the dash using it) the picture is drawn as it is, in every colour, and `MaxColors` / `Block` are not used; without it the screen draws pictures with rectangles, reduced by those two |
 | `label` | fixed text, no background | `Text`, `Font`, `Color`, `Align` (left / center / right) |
 | `value` | text from data | `Bind`, `Format`, `Scale`, `Empty`, `Samples`, `PreviewText`, `Font`, `Color`, `Align`, `PositiveColor` / `NegativeColor`, `Background` |
-| `bar` | gauge fill | `Bind`, `Min`, `Max` (may be below `Min`), `Orientation` (horizontal / vertical), `Reverse`, `Color` (fill), `Fill` (empty part, optional) |
+| `bar` | gauge fill | `Bind`, `Min`, `Max` (may be below `Min`), `Orientation` (horizontal / vertical), `Reverse`, `Color` (fill), `Fill` (empty part, optional). Vertical only: `Bulge` and `PositionStops` (see "Arc gauges") |
 | `deltabar` | segments filling from the centre | `Bind`, `Segments` (per side), `SegmentX` (left edges, 2 x Segments) or `Pitch`, `SegmentWidth`, `Range` (value of a full half), `PositiveColor` (left half, value > 0), `NegativeColor` (right half), `SegmentColor` |
 | `popup` | box shown for `Duration` s when a watched value changes | `Watch` [{`Bind`, `Label`, `Color`, `Format`}], `Font` (label), `ValueFont`, `Color` (text), `Radius` |
 | `dim` | while shown (`Visible`), the whole screen is darker by `Opacity` % (0-95), with the backlight: nothing is redrawn. SimHub dashes darken themselves with a see-through black layer (headlights on); the importer turns that into a `dim` | `Opacity`, `Visible` (no box) |
@@ -218,3 +220,38 @@ A dash is one self-contained JSON file (its pictures are inside as base64), so s
   ]
 }
 ```
+
+## Arc gauges
+
+The screen has no arc command. A vertical `bar` can be bent like one and is drawn with rectangles, so a change of level
+redraws only a few of them:
+
+- `"Bulge": -13`: the bar's band (its `W` less the bulge) bows sideways by that many pixels in the middle of its height,
+  to the left when negative, to the right when positive. The box (`X`, `W`) is the band's whole reach.
+- `"PositionStops": [{"Value": 0, "Color": "#14DF51"}, {"Value": 100, "Color": "#FF005E"}]`: the filled part's colour by
+  place along the bar (0 = where it starts filling), blended between stops: green at the bottom, red at the top, whatever
+  the level.
+
+Two arcs may stand side by side with their boxes overlapping: only their bands count. Give the bar a `Fill` (its empty
+colour) so its empty part is painted in one go. Plugins before 0.8.0 draw such a bar straight.
+
+## Frame rate
+
+A dash runs at 60 updates a second unless it says otherwise: `"FrameRate": 30` (or 15, or 10) holds it lower. A dash that keeps
+leaving frames out at 60 is shown at a steady 30 by the plugin, and the user can set a limit for all dashes or for one.
+(Plugins before 0.8.0 ran a dash without the property at 10.) The screen still gets 25 KB/s on the standard link, so a
+fast dash doesn't get more bytes, it gets them in smaller pieces: 250 bytes of value changes an update at 60 (the frame
+budget; what doesn't fit waits a frame or two, the value that waited longest first). What makes a dash good at 60:
+
+- **Every change one command that leaves the screen right:** a number over one flat colour (it's drawn with its
+  background, ~45 bytes), a bar's step (one fill, ~25 bytes). Six to ten of those fit a frame.
+- **Nothing that has to be put back before it's drawn again:** no values over pictures, gradients or lines, no text
+  over text. Those updates draw over themselves, so they are sent as a held frame, and the screen shows at most ~30 held
+  frames a second (`FrameHold.MinIntervalMs`); the rest of such updates go out as they are.
+- **Built-in keys for what moves fast** (`rpm`, `speed`, `gear`, lap time, delta, pedals): SimHub formulas (`ncalc:`,
+  `js:`) are read 10 times a second whatever the dash's rate.
+- Pop-ups, overlays and page flips are as dear as ever; they take a few frames.
+
+60 needs SimHub's data at 60 a second (a licensed SimHub: the free one gives plugins 10, and the plugin then runs dashes at 10
+and says so on the dash page). `fxdash verify` and `gate` run at the dash's rate: `Fps`, `WorstSecondFps`,
+`LateDrivingFrames` (updates that didn't fit their 1/60 s), `HeldUpdates`, `Budgeted`.

@@ -69,6 +69,8 @@ namespace User.FXProRpmSync
 
         /// <summary>The wheel's echoed marker byte matches our token (it kept power since we wrote it).</summary>
         public bool TokenMatches(int marker) => S.Token >= 128 && marker == S.Token;
+        /// <summary>The token's second copy in the wheel's memory (FxLink.TokenAt, wheel patch build 11).</summary>
+        public bool TokenWordMatches(uint? word) => S.Token >= 128 && word == FxLink.TokenWord(S.Token);
 
         /// <summary>The token to write after connecting (a new one after a power loss).</summary>
         public int Token()

@@ -371,6 +371,69 @@ namespace User.FXProRpmSync
             return changes;
         }
 
+        /// <summary>
+        /// Takes apart elements that make each other draw again (verify's Forced: a gear redrawn at every change of the
+        /// RPM number whose box reaches 7 px into it). Texts' boxes are cut down to where their text can be (every sample,
+        /// as aligned: the text itself stays where it is), and a change is kept only when the measured traffic falls.
+        /// `fxdash untangle`.
+        /// </summary>
+        public static List<string> Untangle(DashDefinition d, bool tiles = false, double seconds = 40)
+        {
+            var changes = new List<string>();
+            string Name(DashElement e) => $"#{d.Elements.IndexOf(e)} {e.Type} {e.Name}";
+            int Index(string label) => int.Parse(label.Substring(1, label.IndexOf(' ') - 1));
+            for (int round = 0; round < 4; round++)
+            {
+                var res = DashVerify.Run(d, 10, 20, seconds, compareEvery: 100000, tiles: tiles);
+                int errors0 = DashTools.Check(d, 10, 20).Errors;
+                var kept = new List<(DashElement E, Rectangle Old)>();
+                var log = new List<string>();
+                foreach (var f in res.Forced.Where(x => x.BytesPerSecond >= 50))
+                {
+                    DashElement a = d.Elements[Index(f.By)], b = d.Elements[Index(f.Redrawn)];
+                    var before = Rectangle.Intersect(Box(a), Box(b));
+                    if (before.Width <= 0 || before.Height <= 0) continue;
+                    var olds = new List<(DashElement E, Rectangle Old)>();
+                    foreach (var e in new[] { a, b })
+                    {
+                        if (e.Type != "value" && e.Type != "label") continue;
+                        var texts = Texts(e);
+                        if (texts.Count == 0 || DashRenderer.FontHeight(e.Font) <= 0) continue;
+                        var band = texts.Select(t => Band(e, t)).Aggregate(Rectangle.Union);
+                        band.Inflate(1, 0);
+                        band.Intersect(Box(e));
+                        if (band.Width <= 0 || band.Height <= 0 || band == Box(e)) continue;
+                        // a value with its own background paints all of its box: that look stays
+                        if (e.Background != null && e.Type == "value") continue;
+                        olds.Add((e, Box(e)));
+                        // (the text is centred in its rows and aligned in its width: the smaller box keeps both)
+                        e.X = band.X; e.Y = band.Y; e.W = band.Width; e.H = band.Height;
+                    }
+                    var after = Rectangle.Intersect(Box(a), Box(b));
+                    if (olds.Count == 0 || Math.Max(0, after.Width) * Math.Max(0, after.Height) >= before.Width * before.Height)
+                    {
+                        foreach (var o in olds) { o.E.X = o.Old.X; o.E.Y = o.Old.Y; o.E.W = o.Old.Width; o.E.H = o.Old.Height; }
+                        continue;
+                    }
+                    kept.AddRange(olds);
+                    foreach (var o in olds)
+                        log.Add($"{Name(o.E)}: box {Str(o.Old)} -> {Str(Box(o.E))}, its text's own area ({Name(a)} made {Name(b)} draw again {f.TimesPerSecond} times a second, {f.BytesPerSecond} B/s)");
+                }
+                if (kept.Count == 0) break;
+                var res2 = DashVerify.Run(d, 10, 20, seconds, compareEvery: 100000, tiles: tiles);
+                bool worse = res2.AvgBytesPerSecond > res.AvgBytesPerSecond * 0.98 || res2.FlashingUpdates > res.FlashingUpdates || (res2.RedrawMismatch != null && res.RedrawMismatch == null)
+                             || DashTools.Check(d, 10, 20).Errors > errors0;
+                if (worse)
+                {
+                    foreach (var o in kept) { o.E.X = o.Old.X; o.E.Y = o.Old.Y; o.E.W = o.Old.Width; o.E.H = o.Old.Height; }
+                    break;
+                }
+                changes.AddRange(log);
+                changes.Add($"traffic {res.AvgBytesPerSecond} -> {res2.AvgBytesPerSecond} B/s");
+            }
+            return changes;
+        }
+
         private static Rectangle Box(DashElement e) => new Rectangle(e.X, e.Y, e.W, e.H);
 
         /// <summary>What check counts as a text's area: a label's text only (it has no background), a value's whole box.</summary>

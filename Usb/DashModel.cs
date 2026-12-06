@@ -64,9 +64,42 @@ namespace User.FXProRpmSync
         [JsonIgnore] public bool Bundled;
         [JsonIgnore] public string FilePath;
 
+        /// <summary>
+        /// Only the formulas of the pages shown are read while a game runs (off by default: every formula, 10 times a
+        /// second). For a dash with many pages and hundreds of formulas (an imported SimHub dash with 400 scripts took
+        /// ~70 ms a round on SimHub's data thread). A formula that keeps its own state (changed(), a script's timers)
+        /// isn't run while its page is hidden, and a page's values are a round old when it's flipped to.
+        /// The round is also limited to ~6 ms per data update (it goes on at the next one), so values can be a few
+        /// tenths of a second old when a dash has more scripts than that pays for.
+        /// </summary>
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] public bool PagedBindings;
+
+        /// <summary>
+        /// How many times a second the dash is updated: 10 (the default, also for 0), 15, 30 or 60. A fast dash gets the
+        /// same bytes a second, so each update gets fewer (the frame budget, DashRenderer.BudgetBytes): it suits dashes
+        /// whose changes are small and stand alone (numbers on flat colour, bars), not ones that put back pictures. 60
+        /// needs SimHub's own data at 60 a second (a licensed SimHub); older plugins ignore this and run at 10.
+        /// </summary>
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] public int FrameRate;
+
+        /// <summary>The rate the dash runs at (FrameRate, as one of 10 / 15 / 30 / 60).</summary>
+        [JsonIgnore] public int Rate => Snap(RateOverride > 0 ? RateOverride : FrameRate);
+
+        internal static int Snap(int r) => r >= 60 ? 60 : r >= 30 ? 30 : r >= 15 ? 15 : 10;
+
+        /// <summary>Above 0: every dash runs at this rate whatever its own FrameRate says (UsbSettings.ForceFrameRate: for
+        /// trying dashes that weren't made for it at 60).</summary>
+        public static int RateOverride;
+
         /// <summary>Every data binding the dash uses (values, conditions, colours, pop-up watches).</summary>
-        public IEnumerable<string> Bindings =>
-            Elements.SelectMany(e => new[] { e.Bind, e.ColorBind }
+        public IEnumerable<string> Bindings => BindingsOf(Elements);
+
+        /// <summary>The bindings of the elements on the pages shown (pageIn: a set's current page) and on every page.</summary>
+        public IEnumerable<string> BindingsOn(Func<int, int> pageIn) =>
+            BindingsOf(Elements.Where(e => e.Visible == null || e.Visible.All(c => !DashPages.TryParse(c, out var set, out var p) || pageIn(set) == p)));
+
+        private static IEnumerable<string> BindingsOf(IEnumerable<DashElement> elements) =>
+            elements.SelectMany(e => new[] { e.Bind, e.ColorBind }
                         .Concat(e.Visible ?? Enumerable.Empty<string>())
                         .Concat(e.Watch?.Select(w => w.Bind) ?? Enumerable.Empty<string>()))
                     .Where(b => !string.IsNullOrEmpty(b)).Distinct();
@@ -299,6 +332,15 @@ namespace User.FXProRpmSync
         public string Orientation = "horizontal";
         /// <summary>Fill from the right (horizontal) or the top (vertical).</summary>
         public bool Reverse;
+        /// <summary>
+        /// A vertical bar bent like an arc gauge: its band (W less the bulge wide) bows sideways by up to this many pixels
+        /// in the middle of its height, to the right when positive, to the left when negative; its ends stay at the box's
+        /// other side. Drawn with rectangles, so a change of level redraws a few of them.
+        /// </summary>
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] public int Bulge;
+        /// <summary>The filled part's colour by place along the bar (Value 0 = where it starts filling, 100 = its far end),
+        /// blended between stops: a rev gauge that is green at the bottom and red at the top whatever its level.</summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)] public List<ColorStop> PositionStops;
 
         // gradient: Colors spread from start to end; Angle 90 = top to bottom, 0 = left to right
         public List<string> Colors;

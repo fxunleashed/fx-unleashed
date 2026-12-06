@@ -13,10 +13,109 @@ namespace User.FXProRpmSync
     /// A header-only flash rewrites just block 0 (one 128 KB NAND erase block: the header and 0xFF), so turning the RAM
     /// drive on or off never needs Simagic's image (FXProDashes docs/screen-header-flash.md).
     /// </summary>
+    /// <summary>
+    /// What the screen says it is: a TJC screen answers `connect` with
+    /// "comok <touch>,<address>,<model>,<firmware version>,<MCU code>,<serial>,<flash size>" (read through wheel patch
+    /// build 10+, which keeps the screen's answers where the PC can read them).
+    /// </summary>
+    internal sealed class ScreenIdentity
+    {
+        public string Model, Firmware, Mcu, Serial, Flash, Raw;
+
+        public static ScreenIdentity Parse(string answer)
+        {
+            if (string.IsNullOrEmpty(answer)) return null;
+            int at = answer.IndexOf("comok", StringComparison.Ordinal);
+            if (at < 0) return null;
+            var f = answer.Substring(at + 5).Trim().Split(',');
+            if (f.Length < 7) return null;
+            string flash = f[6].Trim();
+            int dash = flash.IndexOf('-');
+            if (dash > 0) flash = flash.Substring(0, dash);
+            return new ScreenIdentity { Model = f[2].Trim(), Firmware = f[3].Trim(), Mcu = f[4].Trim(), Serial = f[5].Trim(), Flash = flash, Raw = answer.Substring(at) };
+        }
+
+        /// <summary>For the log and the flash ledger (no serial number).</summary>
+        public override string ToString() => $"{Model}, firmware {Firmware}, MCU {Mcu}, flash {Flash}";
+    }
+
     internal sealed class ScreenImage
     {
         public string Id, WheelApp, SimproFile, SfuSha256, TftSha256, Seal, Header;
+        /// <summary>
+        /// What a screen that carries this image answers to `connect` (its model, its firmware version, its flash size),
+        /// as the maintainer's screen does with the whole 1.3.11 image on it. A header upload only passes the screen's
+        /// check when every other block on it is this image, so a screen that says anything else gets no header.
+        /// </summary>
+        public string ScreenModel, ScreenFirmware, ScreenFlash;
+
+        /// <summary>Null when the screen's own answer fits this image; else what differs, in words.</summary>
+        public string Mismatch(ScreenIdentity id)
+        {
+            if (id == null) return null;
+            var why = new List<string>();
+            if (ScreenModel != null && id.Model != ScreenModel) why.Add($"it is a {id.Model} (the image is for a {ScreenModel})");
+            if (ScreenFirmware != null && id.Firmware != ScreenFirmware) why.Add($"its firmware is version {id.Firmware} (the image carries {ScreenFirmware})");
+            if (ScreenFlash != null && id.Flash != ScreenFlash) why.Add($"its storage is {id.Flash} bytes (expected {ScreenFlash})");
+            return why.Count == 0 ? null : string.Join("; ", why);
+        }
         public long TftSize;
+        /// <summary>Where the whole image can be fetched from (a zip or the .tft itself): nothing is taken on trust, what
+        /// arrives is checked byte for byte against this record (CheckFull) before it's kept.</summary>
+        public string FullUrl;
+        /// <summary>Used in place of every record's FullUrl when set (a file path or URL: tests, a mirror).</summary>
+        public static string FullUrlOverride = Environment.GetEnvironmentVariable("FXPRO_SCREEN_IMAGE_URL");
+
+        /// <summary>
+        /// Fetches the whole image (FullUrl), checks it and keeps it in the plugin's folder, as ImportFull does with a
+        /// file the user picked. `progress` gets 0..1. Returns null when it's there and right, else why not.
+        /// </summary>
+        public string DownloadFull(Action<double> progress)
+        {
+            string from = !string.IsNullOrEmpty(FullUrlOverride) ? FullUrlOverride : FullUrl;
+            if (string.IsNullOrEmpty(from)) return "This version of the plugin has no download for the screen image.";
+            string tmp = null;
+            try
+            {
+                Directory.CreateDirectory(FullImageFolder);
+                bool zip = from.Split('?')[0].EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+                tmp = Path.Combine(FullImageFolder, "download" + (zip ? ".zip" : ".tft"));
+                const long Cap = 32L * 1024 * 1024;   // (the image is 9 MB: anything far bigger isn't it)
+                if (!from.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (new FileInfo(from).Length > Cap) return "The file is too big to be the screen image.";
+                    File.Copy(from, tmp, true);
+                }
+                else
+                    using (var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromMinutes(10) })
+                    {
+                        http.DefaultRequestHeaders.UserAgent.ParseAdd("FXUnleashed");
+                        using (var r = http.GetAsync(from, System.Net.Http.HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult())
+                        {
+                            if (!r.IsSuccessStatusCode) return $"The download answered {(int)r.StatusCode} ({r.ReasonPhrase}).";
+                            long total = r.Content.Headers.ContentLength ?? TftSize;
+                            if (total > Cap) return "The download is too big to be the screen image.";
+                            using (var src = r.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
+                            using (var dst = File.Create(tmp))
+                            {
+                                var buf = new byte[81920]; long got = 0; int n;
+                                while ((n = src.Read(buf, 0, buf.Length)) > 0)
+                                {
+                                    got += n;
+                                    if (got > Cap) return "The download is too big to be the screen image.";
+                                    dst.Write(buf, 0, n);
+                                    progress?.Invoke(Math.Min(1.0, (double)got / Math.Max(1, total)));
+                                }
+                            }
+                        }
+                    }
+                var img = ImportFull(tmp, out var error);
+                if (img == null) return error;
+                return img.Id == Id ? null : $"The download holds screen image {img.Id}, not {Id}.";
+            }
+            catch (Exception e) { return "Couldn't download the screen image: " + (e.InnerException?.Message ?? e.Message); }
+            finally { try { if (tmp != null && File.Exists(tmp)) File.Delete(tmp); } catch { } }
+        }
         public Dictionary<string, string> Blocks = new Dictionary<string, string>();
 
         public const int Block0 = 0x20000;      // 64 pages of 2 KB

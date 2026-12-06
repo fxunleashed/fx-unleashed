@@ -49,6 +49,42 @@ namespace User.FXProRpmSync
         public List<VerifyChange> ChangeFlashes, SlowChanges;
         /// <summary>What drawing the dash from scratch sends (static layer and first values): what loading it takes.</summary>
         public int FullDrawBytes;
+        /// <summary>Updates were sent as whole frames (FrameHold: what the plugin does), so only what a frame ends on is
+        /// ever shown. False: each command shown as it comes (before frames were held; `--no-hold`).</summary>
+        public bool HeldFrames;
+        /// <summary>The rate the dash was run at (its FrameRate: 10, 15, 30 or 60 updates a second), and how many of its
+        /// updates went out as held frames (the screen shows 45 a second clean, not 60: FrameHold).</summary>
+        public int FrameRate; public long HeldUpdates;
+        /// <summary>How long the slowest update took to reach the panel (sending it at 25 KB/s, or the screen drawing it,
+        /// whichever is longer), when, and what sent the most in it. The dash updates every 100 ms: a frame over that
+        /// holds up the next one.</summary>
+        public int WorstFrameMs; public double WorstFrameAt; public Dictionary<string, long> WorstFrameBy = new Dictionary<string, long>();
+        /// <summary>The same for updates in which nothing came or went (plain driving: values, bars, colours).</summary>
+        public int WorstDrivingFrameMs; public double WorstDrivingFrameAt;
+        /// <summary>Updates that took over 100 ms (the next one is late), and how many of those while nothing came or went.</summary>
+        public int LateFrames, LateDrivingFrames;
+        /// <summary>Frames a second over the run (10 when every update is on time) and in its worst second.</summary>
+        public double Fps, WorstSecondFps;
+        /// <summary>From an update's start to the screen being done with it, averaged over the updates that drew
+        /// something (what build 11's screen gate measures on the wheel: `/api/wheel/frames?probe=1`).</summary>
+        public double AvgDrawnFrameMs;
+        /// <summary>The share of the run the screen itself was busy drawing (pictures from its RAM drive and smoothed
+        /// shapes cost time, not bytes).</summary>
+        public double ScreenBusyPercent;
+        /// <summary>The slowest updates: when, how long, what came or went in them and what sent the most.</summary>
+        public List<VerifyFrame> SlowFrames = new List<VerifyFrame>();
+        /// <summary>Elements drawn again though they hadn't changed, because of another one: `By` was drawn under them or
+        /// went from under or over them. The usual reason for traffic nobody expects (a gear redrawn at every step of the
+        /// rev bar behind it). Most bytes first.</summary>
+        public List<VerifyForced> Forced = new List<VerifyForced>();
+        /// <summary>The frame budget at work (DashRenderer.FrameBudgetBytes): values whose changes had to wait for their
+        /// turn, with how often they changed and how often they were drawn. Not a fault: it keeps a busy dash at 10 frames
+        /// a second. A value shown much less often than it changes is where traffic can be saved (fewer decimals, a
+        /// plainer background, what Forced names).</summary>
+        public List<VerifyGoverned> Budgeted = new List<VerifyGoverned>();
+        public int FrameBudgetBytes;
+        /// <summary>The run's bytes by kind of command (fill, xstr, ramv, draw_h, cirs, ref_...), and how many of each.</summary>
+        public Dictionary<string, long> BytesByCommand = new Dictionary<string, long>(), CountByCommand = new Dictionary<string, long>();
         /// <summary>Overlays that take over a second of the screen to come or go, but no more than drawing the dash from
         /// scratch (an overlay over most of the screen can't cost less): worth knowing, not a fault.</summary>
         public List<string> Notes = new List<string>();
@@ -56,11 +92,17 @@ namespace User.FXProRpmSync
 
     public sealed class VerifyOverlay
     {
-        public string Overlay, Conditions; public int Page, Elements, ShowBytes, HideBytes, FlashingUpdates;
+        public string Overlay, Conditions; public int Page, Elements, ShowBytes, HideBytes, ShowMs, HideMs, FlashingUpdates;
         /// <summary>What sent the most when it showed / went (bytes by element).</summary>
         public Dictionary<string, long> ShowBy, HideBy;
         public VerifyFlash Flash;
     }
+
+    public sealed class VerifyFrame { public double Time; public int Ms, Bytes, SendMs, ScreenMs; public List<string> Changed = new List<string>(); public Dictionary<string, long> By = new Dictionary<string, long>(); }
+
+    public sealed class VerifyGoverned { public string Element; public double ChangesPerSecond, DrawnPerSecond; }
+
+    public sealed class VerifyForced { public string Redrawn, By; public double TimesPerSecond; public int BytesPerSecond; public string Overlap; }
 
     public sealed class VerifyEvent { public double Time; public int Bytes; public List<string> Shown = new List<string>(), Hidden = new List<string>(); }
 
@@ -70,19 +112,20 @@ namespace User.FXProRpmSync
 
     public sealed class VerifyFlash { public double Time; public int Pixels; public string Box; public List<string> Elements = new List<string>(); }
 
-    public sealed class VerifyTraffic { public string Element; public int BytesPerSecond; public double DrawsPerSecond; }
+    public sealed class VerifyTraffic { public string Element; public int BytesPerSecond; public double DrawsPerSecond; /// <summary>The screen's own drawing time for it, ms in each second.</summary>
+        public double ScreenMsPerSecond; }
 
     public static class DashVerify
     {
         /// <summary>Runs the demo lap for `seconds` (the dash updated 10 times a second, as on the wheel).</summary>
         public static VerifyResult Run(DashDefinition d, int left = 10, int top = 20, double seconds = 120, int compareEvery = 10, bool tiles = false, bool overlays = false, bool demoShowcase = false)
         {
-            var res = new VerifyResult { Seconds = seconds };
+            var res = new VerifyResult { Seconds = seconds, HeldFrames = FrameHold.Enabled };
             var showcase = demoShowcase ? new OverlayShowcase(d) : null;
             if (demoShowcase) { res.ChangeFlashes = new List<VerifyChange>(); res.SlowChanges = new List<VerifyChange>(); }
             using (var screen = new WatchScreen())
             {
-                var r = new DashRenderer(screen, d, left, top);
+                var r = new DashRenderer(screen, d, left, top) { SimulatedTime = true };
                 string current = "(start)";
                 r.Trace = t => { if (t.StartsWith("#")) current = Trim(t, d); };
                 screen.Owner = () => current;
@@ -92,27 +135,38 @@ namespace User.FXProRpmSync
                 using (var counter = new WatchScreen())
                 {
                     // the dash from scratch with its first values, on a screen of its own
-                    var pr = new DashRenderer(counter, d, left, top);
+                    var pr = new DashRenderer(counter, d, left, top) { SimulatedTime = true };
                     if (tiles) { pr.EnableTiles(); pr.UseTiles(true); }
                     pr.DrawAll(); pr.Update(new UsbDemo(d) { BudgetMs = null }.Step(0.1), 0.1);
                     res.FullDrawBytes = (int)counter.Bytes;
                 }
                 var bytesBy = new Dictionary<string, long>();
                 var drawsBy = new Dictionary<string, int>();
+                double screenFree = 0, showDue = -1, frameMsSum = 0; int frameCount = 0;
+                double runClock = 0, secClock = 0; int secFrames = 0; // the wheel's clock: an update over 100 ms makes the next one late
+                double busy0 = screen.DrawSeconds;
+                screen.SecondsBy = new Dictionary<string, double>();
                 r.DrawCounts = new Dictionary<DashElement, int>();
+                r.Forced = new Dictionary<(int, int), (int, long)>();
                 bool[] wasVis = null;
+                int lastCompare = 0;
+                r.Governed = new Dictionary<DashElement, (int, int)>();
                 long start = screen.Bytes, secStart = screen.Bytes;
                 var secBy = new Dictionary<string, long>();
-                int steps = (int)Math.Round(seconds * 30);
+                // the dash's own rate (DashDefinition.FrameRate): the simulated car in steps of 1/30 s (1/60 for a 60 fps dash)
+                int rate = d.Rate, sps = rate > 30 ? 60 : 30, every = sps / rate;
+                double period = 1.0 / rate;
+                res.FrameRate = rate; res.WorstSecondFps = rate;
+                int steps = (int)Math.Round(seconds * sps);
                 // a dash with pages flips through them during the run (each page shown a few times), as a driver would
                 int pages = d.FlipCount, page = 0;
                 if (pages > 1) res.PageEvery = Math.Max(2, Math.Min(15, Math.Floor(seconds / (pages * 3))));
                 double nextFlip = res.PageEvery;
                 for (int k = 1; k <= steps; k++)
                 {
-                    var v = demo.Step(1 / 30.0);
-                    if (k % 3 != 0) continue;
-                    double now = k / 30.0;
+                    var v = demo.Step(1.0 / sps);
+                    if (k % every != 0) continue;
+                    double now = k / (double)sps;
                     showcase?.Apply(v, now); // the wheel's demo: the overlays in turn
                     bool flip = pages > 1 && now >= nextFlip;
                     if (flip) { page = (page + 1) % pages; nextFlip += res.PageEvery; res.PageFlips++; }
@@ -135,6 +189,9 @@ namespace User.FXProRpmSync
                     current = "(areas of elements that hid)";
                     int events = r.PopupEvents, overText = r.PictureOverTextEvents;
                     long before = screen.Bytes;
+                    double send0 = screen.SendSeconds, draw0 = screen.DrawSeconds;
+                    long presents0 = screen.Presents, atoms0 = screen.Atoms, reports0 = screen.ReportsSoFar();
+                    var frameBy = new Dictionary<string, long>(bytesBy);
                     // diagnostics: FXDASH_TRACE_AT=<seconds> prints what the update at that time draws, and why
                     var traceAt = Environment.GetEnvironmentVariable("FXDASH_TRACE_AT");
                     // (or FROM-TO: every update between)
@@ -145,6 +202,9 @@ namespace User.FXProRpmSync
                     if (tracing) Console.Error.WriteLine($"== {now:0.0}s");
                     var keepTrace = r.Trace;
                     if (tracing) { r.Trace = t => { keepTrace(t); Console.Error.WriteLine(t); }; screen.Echo = true; }
+                    // the check against a full redraw needs everything up to date: taken at an update that held nothing
+                    // back, or (a dash that always does) with the budget off for one update in 50
+                    if (res.Updates - lastCompare >= 5 * rate || k + every > steps) r.Unbudgeted = true;
                     r.Update(v, now);
                     if (tracing) { r.Trace = keepTrace; screen.Echo = false; }
                     popup |= r.PopupEvents != events; // a pop-up element came up or went: drawn on purpose
@@ -156,6 +216,57 @@ namespace User.FXProRpmSync
                     if (flip && !alsoOverlay) res.WorstPageFlipBytes = Math.Max(res.WorstPageFlipBytes, (int)(screen.Bytes - before));
                     if (ev != null) ev.Bytes = (int)(screen.Bytes - before);
                     var flash = screen.End();
+                    // how long the update takes to show: sent at the USB pace while the screen draws, whichever ends later
+                    if (k > every)
+                    {
+                        double sendS = screen.SendSeconds - send0, drawS = screen.DrawSeconds - draw0, frameS = Math.Max(sendS, drawS);
+                        // The screen's side as a timeline (runClock is this update's moment on the wheel's clock), as measured
+                        // on the wheel with build 11 (ScreenModel.TimerSeconds): the update's bytes arrive a USB report at a
+                        // time; an atom is carried out only once all of it is there. Every 16 ms the screen, when it has no
+                        // command waiting and something was drawn, shows the frame: it waits for the panel's refresh and
+                        // copies the frame, and takes nothing meanwhile. An update that arrives during that waits for it.
+                        // The update is done when its last command is (that's when the next may go).
+                        if (drawS > 0)
+                        {
+                            double usb = (screen.ReportsSoFar() - reports0) * ScreenModel.ReportSeconds;
+                            bool atom = screen.Atoms > atoms0, shownOnDemand = screen.Presents > presents0;
+                            double arrives = runClock + (atom ? usb : ScreenModel.ReportSeconds);
+                            // the frame of what was drawn before: shown at the screen's 16 ms turn, if that came before this arrived
+                            if (showDue >= 0 && showDue <= arrives)
+                            {
+                                screenFree = Math.Max(screenFree, Math.Ceiling(Math.Max(showDue, screenFree) / ScreenModel.PanelSeconds - 1e-9) * ScreenModel.PanelSeconds + ScreenModel.CopySeconds);
+                                showDue = -1;
+                            }
+                            double begins = Math.Max(arrives, screenFree);
+                            double end = Math.Max(begins + drawS, atom ? 0 : runClock + usb);
+                            frameS = end - runClock + ScreenModel.TurnaroundSeconds;
+                            screenFree = end;
+                            // (what this one drew is shown at the next 16 ms turn after it's done; a frame shown on demand already is)
+                            showDue = shownOnDemand ? -1 : Math.Ceiling(end / ScreenModel.TimerSeconds - 1e-9) * ScreenModel.TimerSeconds;
+                            frameMsSum += frameS * 1000; frameCount++;
+                        }
+                        int ms = (int)Math.Round(frameS * 1000);
+                        bool cameOrWent = wasPrev != null && Enumerable.Range(0, vis.Length).Any(i => vis[i] != wasPrev[i]);
+                        cameOrWent |= r.PopupEvents != events || flip;
+                        double step = Math.Max(period, frameS);
+                        runClock += step; secClock += step; secFrames++;
+                        if (secClock >= 1) { res.WorstSecondFps = Math.Min(res.WorstSecondFps, Math.Round(secFrames / secClock, 1)); secClock = 0; secFrames = 0; }
+                        bool late = frameS > period * 1.05;
+                        if (late) { res.LateFrames++; if (!cameOrWent) res.LateDrivingFrames++; }
+                        Dictionary<string, long> By() => bytesBy.Select(kv => (kv.Key, V: kv.Value - (frameBy.TryGetValue(kv.Key, out var b2) ? b2 : 0))).Where(x => x.V > 0)
+                            .OrderByDescending(x => x.V).Take(4).ToDictionary(x => x.Key, x => x.V);
+                        if (ms > res.WorstFrameMs) { res.WorstFrameMs = ms; res.WorstFrameAt = Math.Round(now, 2); res.WorstFrameBy = By(); }
+                        if (!cameOrWent && ms > res.WorstDrivingFrameMs) { res.WorstDrivingFrameMs = ms; res.WorstDrivingFrameAt = Math.Round(now, 2); }
+                        if (late && (res.SlowFrames.Count < 12 || ms > res.SlowFrames.Min(f => f.Ms)))
+                        {
+                            if (res.SlowFrames.Count >= 12) res.SlowFrames.Remove(res.SlowFrames.OrderBy(f => f.Ms).First());
+                            res.SlowFrames.Add(new VerifyFrame
+                            {
+                                Time = Math.Round(now, 2), Ms = ms, Bytes = (int)(screen.Bytes - before), SendMs = (int)Math.Round(sendS * 1000), ScreenMs = (int)Math.Round(drawS * 1000), By = By(),
+                                Changed = wasPrev == null ? new List<string>() : Group(Enumerable.Range(0, vis.Length).Where(i => vis[i] != wasPrev[i]).Select(i => (vis[i] ? "+" : "-") + Label(d, d.Elements[i])).ToList()),
+                            });
+                        }
+                    }
                     if (showcase != null && popup && wasPrev != null)
                     {
                         // what changed: the boxes of the elements that came or went; a pixel outside them that flashed is a redraw
@@ -185,8 +296,8 @@ namespace User.FXProRpmSync
                         }
                     }
                     // the first update draws every value for the first time: loading the dash (FullDrawBytes), not driving
-                    if (k == 3) { secStart = screen.Bytes; secBy = new Dictionary<string, long>(bytesBy); }
-                    if (k % 30 == 0)
+                    if (k == every) { secStart = screen.Bytes; secBy = new Dictionary<string, long>(bytesBy); }
+                    if (k % sps == 0)
                     {
                         int sec = (int)(screen.Bytes - secStart);
                         res.Timeline.Add(new VerifySecond
@@ -203,8 +314,9 @@ namespace User.FXProRpmSync
                         }
                         secStart = screen.Bytes; secBy = new Dictionary<string, long>(bytesBy);
                     }
-                    if (res.RedrawMismatch == null && !r.PopupShowing && (res.Updates % compareEvery == 0 || k + 3 > steps))
+                    if (res.RedrawMismatch == null && !r.PopupShowing && r.HeldBack == 0 && (res.Updates - lastCompare >= compareEvery * rate / 10 || k + every > steps))
                     {
+                        lastCompare = res.Updates;
                         using (var full = new PreviewScreen())
                         {
                             var fr = new DashRenderer(full, d, left, top) { TileQuality = tiles ? 100 : 0 };
@@ -229,6 +341,32 @@ namespace User.FXProRpmSync
                     }
                 }
                 res.AvgBytesPerSecond = (int)((screen.Bytes - start) / Math.Max(0.1, seconds));
+                res.Fps = runClock > 0 ? Math.Round((res.Updates - 1) / runClock, 2) : rate;
+                res.AvgDrawnFrameMs = frameCount > 0 ? Math.Round(frameMsSum / frameCount, 2) : 0;
+                res.ScreenBusyPercent = Math.Round(100 * (screen.DrawSeconds - busy0) / Math.Max(0.1, seconds), 1);
+                res.SlowFrames = res.SlowFrames.OrderByDescending(f => f.Ms).ToList();
+                var secondsBy = screen.SecondsBy; screen.SecondsBy = null;
+                res.Forced = r.Forced.Where(kv => kv.Value.Item2 / Math.Max(0.1, seconds) >= 20).OrderByDescending(kv => kv.Value.Item2).Take(12).Select(kv =>
+                {
+                    DashElement a = d.Elements[kv.Key.Item1], b = d.Elements[kv.Key.Item2];
+                    var o = Rectangle.Intersect(new Rectangle(a.X, a.Y, a.W, a.H), new Rectangle(b.X, b.Y, b.W, b.H));
+                    return new VerifyForced
+                    {
+                        Redrawn = Label(d, b), By = Label(d, a), TimesPerSecond = Math.Round(kv.Value.Item1 / Math.Max(0.1, seconds), 1),
+                        BytesPerSecond = (int)(kv.Value.Item2 / Math.Max(0.1, seconds)), Overlap = o.Width > 0 && o.Height > 0 ? $"{o.X},{o.Y} {o.Width}x{o.Height}" : "none (through a repaint)",
+                    };
+                }).ToList();
+                r.Forced = null;
+                res.FrameBudgetBytes = r.BudgetBytes;
+                res.HeldUpdates = screen.ByVerb.Count > 0 && screen.CountByVerb.TryGetValue("ref_star", out var stars) ? stars : 0;
+                res.BytesByCommand = screen.ByVerb.OrderByDescending(kv => kv.Value).ToDictionary(kv => kv.Key, kv => kv.Value);
+                res.CountByCommand = screen.CountByVerb.OrderByDescending(kv => kv.Value).ToDictionary(kv => kv.Key, kv => kv.Value);
+                res.Budgeted = r.Governed.Where(kv => kv.Value.Item2 > 0).OrderByDescending(kv => kv.Value.Item2).Take(12).Select(kv => new VerifyGoverned
+                {
+                    Element = Label(d, kv.Key), ChangesPerSecond = Math.Round((kv.Value.Item1 + kv.Value.Item2) / Math.Max(0.1, seconds), 1),
+                    DrawnPerSecond = Math.Round(kv.Value.Item1 / Math.Max(0.1, seconds), 1),
+                }).ToList();
+                r.Governed = null;
                 if (overlays) Sweep(d, r, screen, demo, res, left, top, seconds, tiles);
                 foreach (var kv in r.DrawCounts) drawsBy[Label(d, kv.Key)] = kv.Value;
                 res.Traffic = bytesBy.Where(kv => kv.Key != "(start)").OrderByDescending(kv => kv.Value).Take(10)
@@ -236,12 +374,17 @@ namespace User.FXProRpmSync
                     {
                         Element = kv.Key, BytesPerSecond = (int)(kv.Value / Math.Max(0.1, seconds)),
                         DrawsPerSecond = Math.Round((drawsBy.TryGetValue(kv.Key, out var c) ? c : 0) / Math.Max(0.1, seconds), 1),
+                        ScreenMsPerSecond = Math.Round(1000 * (secondsBy.TryGetValue(kv.Key, out var sb) ? sb : 0) / Math.Max(0.1, seconds), 1),
                     }).ToList();
             }
             if (res.AvgBytesPerSecond > 12000) res.Problems.Add($"average traffic {res.AvgBytesPerSecond} B/s: aim under 12000 (the screen takes 25000; the lights share the time)");
             if (res.WorstSecondBytes > VerifyResult.BudgetBytesPerSecond) res.Problems.Add($"busiest second {res.WorstSecondBytes} B: over the screen's 25000 B/s, updates fall behind then");
             if (res.FlashingUpdates > 0) res.Problems.Add($"{res.FlashingUpdates} of {res.Updates} updates flash (see Flashes)");
             if (res.RedrawMismatch != null) res.Problems.Add("drawing error: " + res.RedrawMismatch);
+            if (res.WorstDrivingFrameMs > 250)
+                res.Problems.Add($"with nothing coming or going, an update takes {res.WorstDrivingFrameMs} ms at {res.WorstDrivingFrameAt:0.0}s ({1000.0 / res.WorstDrivingFrameMs:0.#} frames a second then; see SlowFrames)");
+            if (res.LateDrivingFrames > res.Updates / 20)
+                res.Problems.Add($"{res.LateDrivingFrames} of {res.Updates} updates are late with nothing coming or going (over {1000 / res.FrameRate} ms each: the dash runs under its {res.FrameRate} frames a second; see SlowFrames and Traffic)");
             if (res.WorstPageFlipBytes > VerifyResult.BudgetBytesPerSecond / 2)
                 res.Problems.Add($"a page flip sends {res.WorstPageFlipBytes} B (~{res.WorstPageFlipBytes / (double)VerifyResult.BudgetBytesPerSecond:0.0} s on the screen): keep pages small or plain");
             if (res.SlowChanges != null) res.SlowChanges = res.SlowChanges.OrderByDescending(c => c.Bytes).Take(25).ToList();
@@ -310,15 +453,18 @@ namespace User.FXProRpmSync
                         screen.Begin(by);
                         int events = r.PopupEvents, overText = r.PictureOverTextEvents;
                         long before = screen.Bytes;
+                        double send0 = screen.SendSeconds, draw0 = screen.DrawSeconds;
+                        if (k == 14 || k == 22) r.Unbudgeted = true; // (checked against a full redraw below)
                         r.Update(v, now);
+                        int frameMs = (int)Math.Round(1000 * Math.Max(screen.SendSeconds - send0, screen.DrawSeconds - draw0));
                         changed |= r.PopupEvents != events || r.PictureOverTextEvents != overText;
                         r.Trace = keepTrace;
                         screen.Echo = false;
                         int bytes = (int)(screen.Bytes - before);
                         var flash = screen.End();
                         Dictionary<string, long> Top(Dictionary<string, long> x) => x.OrderByDescending(kv => kv.Value).Take(4).ToDictionary(kv => kv.Key, kv => kv.Value);
-                        if (k == 0) { o.ShowBytes = bytes; o.ShowBy = Top(by); }
-                        if (k == 15) { o.HideBytes = bytes; o.HideBy = Top(by); }
+                        if (k == 0) { o.ShowBytes = bytes; o.ShowMs = frameMs; o.ShowBy = Top(by); }
+                        if (k == 15) { o.HideBytes = bytes; o.HideMs = frameMs; o.HideBy = Top(by); }
                         if (!changed && flash.Pixels > 0)
                         {
                             o.FlashingUpdates++;
@@ -431,34 +577,68 @@ namespace User.FXProRpmSync
             return x1 < 0 ? Rectangle.Empty : Rectangle.FromLTRB(x0, y0, x1 + 1, y1 + 1);
         }
 
-        /// <summary>A simulated screen that counts bytes and watches every pixel each command touches in an update.</summary>
-        private sealed class WatchScreen : IScreenSink, IDisposable
+        /// <summary>
+        /// A simulated screen that counts bytes and time, and watches what the panel shows during an update: every frame
+        /// the screen would show (FrameHold: the end of each held stretch; without a hold, after any command, as the real
+        /// screen shows its drawing whenever its queue is empty, which at USB speed is all the time).
+        /// </summary>
+        private sealed class WatchScreen : IScreenSink, IAtomGate, IDisposable
         {
             public readonly PreviewScreen P = new PreviewScreen();
             public long Bytes;
+            /// <summary>What sending took so far at the USB pace, and what the screen took to draw it (ScreenModel).</summary>
+            public double SendSeconds, DrawSeconds;
+            public Dictionary<string, double> SecondsBy;
+            public readonly Dictionary<string, long> ByVerb = new Dictionary<string, long>(), CountByVerb = new Dictionary<string, long>();
             public Func<string> Owner;
             private Dictionary<string, long> bytesBy;
             private int[] before;
-            private readonly Dictionary<int, List<int>> seen = new Dictionary<int, List<int>>();
+            // (pixel, colour) for every colour a pixel was shown in that isn't what it had before the update
+            private readonly List<long> shown = new List<long>();
+            private bool held, stopped;
+            /// <summary>Frames shown on demand (ref_star) so far.</summary>
+            public long Presents, Atoms;
+            // USB reports, as FxHostScreen packs them: compact commands whole (wheel patch build 10+), plain text as a stream
+            private readonly CompactCodec codec = new CompactCodec();
+            private long reports; private int inReport;
+            /// <summary>Reports sent, the one being filled included (an update ends with a flush).</summary>
+            public long ReportsSoFar() { if (inReport > 0) { reports++; inReport = 0; } return reports; }
+            private void Pack(string c)
+            {
+                if (ScreenModel.Compact && c.Length <= 58)
+                    foreach (var op in codec.Encode(c))
+                    {
+                        if (inReport + op.Length > 61) { reports++; inReport = 0; }
+                        inReport += op.Length;
+                    }
+                else
+                {
+                    int n = inReport + c.Length + 3;
+                    reports += n / 61; inReport = n % 61;
+                }
+            }
+            public bool AtomRoom(int bytes) => ScreenModel.AtomGate;
+            private readonly List<Rectangle> drawn = new List<Rectangle>();
+            private static readonly Dictionary<string, Size> sizes = new Dictionary<string, Size>();
 
             public sealed class Flash { public int Pixels; public Rectangle Box; public List<Point> Points = new List<Point>(); }
 
-            public void Begin(Dictionary<string, long> by) { bytesBy = by; before = Pixels(P.Bitmap); seen.Clear(); }
+            public void Begin(Dictionary<string, long> by) { bytesBy = by; before = Pixels(P.Bitmap); shown.Clear(); drawn.Clear(); }
 
             public Flash End()
             {
+                if (drawn.Count > 0) Show(); // (a hold left open: what it drew counts as shown)
                 var after = Pixels(P.Bitmap);
                 var f = new Flash();
-                foreach (var kv in seen)
+                var counted = new HashSet<int>();
+                foreach (long s in shown)
                 {
-                    int p = kv.Key;
-                    if (kv.Value.Any(c => c != before[p] && c != after[p]))
-                    {
-                        f.Pixels++;
-                        var pt = new Point(p % DashRenderer.Width, p / DashRenderer.Width);
-                        if (f.Points.Count < 4000) f.Points.Add(pt);
-                        f.Box = f.Box.IsEmpty ? new Rectangle(pt, new Size(1, 1)) : Rectangle.Union(f.Box, new Rectangle(pt, new Size(1, 1)));
-                    }
+                    int p = (int)(s >> 32), c = (int)s;
+                    if (c == after[p] || !counted.Add(p)) continue;
+                    f.Pixels++;
+                    var pt = new Point(p % DashRenderer.Width, p / DashRenderer.Width);
+                    if (f.Points.Count < 4000) f.Points.Add(pt);
+                    f.Box = f.Box.IsEmpty ? new Rectangle(pt, new Size(1, 1)) : Rectangle.Union(f.Box, new Rectangle(pt, new Size(1, 1)));
                 }
                 before = null;
                 return f;
@@ -466,39 +646,70 @@ namespace User.FXProRpmSync
 
             public bool Echo;
 
+            private static Size PictureSize(string name)
+            {
+                lock (sizes)
+                {
+                    if (sizes.TryGetValue(name, out var s)) return s;
+                    s = Size.Empty;
+                    if (ScreenTiles.Registry.TryGetValue(name, out var jpeg))
+                        try { using (var ms = new System.IO.MemoryStream(jpeg)) using (var img = Image.FromStream(ms, false, false)) s = img.Size; } catch (ArgumentException) { }
+                    return sizes[name] = s;
+                }
+            }
+
             public void Cmd(string c)
             {
                 if (Echo) Console.Error.WriteLine("    > " + c);
                 P.Cmd(c);
+                Pack(c);
                 int n = c.Length + 3;
                 Bytes += n;
-                if (bytesBy != null && Owner != null) { var o = Owner(); bytesBy[o] = (bytesBy.TryGetValue(o, out var b) ? b : 0) + n; }
-                if (before == null) return;
-                Rectangle area;
-                if (c.StartsWith("fill ") || c.StartsWith("xstr "))
+                SendSeconds += n / ScreenModel.BytesPerSecond;
+                int sp = c.IndexOf(' ');
+                string verb = c.StartsWith("sets \"ramv", StringComparison.Ordinal) ? "ramv" : sp > 0 ? c.Substring(0, sp) : c;
+                ByVerb[verb] = (ByVerb.TryGetValue(verb, out var vb) ? vb : 0) + n;
+                CountByVerb[verb] = (CountByVerb.TryGetValue(verb, out var vc) ? vc : 0) + 1;
+                double t = ScreenModel.Seconds(c, PictureSize);
+                DrawSeconds += t;
+                if (Owner != null)
                 {
-                    var a = c.Substring(5).Split(',');
-                    area = new Rectangle(int.Parse(a[0], CultureInfo.InvariantCulture), int.Parse(a[1], CultureInfo.InvariantCulture),
-                                         int.Parse(a[2], CultureInfo.InvariantCulture), int.Parse(a[3], CultureInfo.InvariantCulture));
+                    var o = Owner();
+                    if (bytesBy != null) bytesBy[o] = (bytesBy.TryGetValue(o, out var b) ? b : 0) + n;
+                    if (SecondsBy != null) SecondsBy[o] = (SecondsBy.TryGetValue(o, out var sb) ? sb : 0) + t;
                 }
-                else if (c.StartsWith("cls")) area = new Rectangle(0, 0, DashRenderer.Width, DashRenderer.Height);
-                else return;
+                if (c == "ref_stop") { held = true; return; }
+                if (c == "ref_star") { held = false; Presents++; Show(); return; }
+                // (an atom, FrameHold: nothing between the two is carried out before com_star has come, and then all of it
+                // one behind the other, so the screen shows none of it before the last)
+                if (c == "com_stop") { stopped = true; return; }
+                if (c == "com_star") { stopped = false; Atoms++; if (!held) Show(); return; }
+                if (before == null) return;
+                var area = ScreenModel.Area(c, PictureSize);
                 area.Intersect(new Rectangle(0, 0, DashRenderer.Width, DashRenderer.Height));
                 if (area.Width <= 0 || area.Height <= 0) return;
-                var bd = P.Bitmap.LockBits(area, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-                var row = new int[area.Width];
-                for (int y = 0; y < area.Height; y++)
-                {
-                    System.Runtime.InteropServices.Marshal.Copy(bd.Scan0 + y * bd.Stride, row, 0, area.Width);
-                    for (int x = 0; x < area.Width; x++)
+                drawn.Add(area);
+                if (!held && !stopped) Show();
+            }
+
+            /// <summary>The panel shows the frame as it is now: what was drawn since the last time is looked at.</summary>
+            private void Show()
+            {
+                if (before != null)
+                    foreach (var area in drawn)
                     {
-                        int p = (area.Y + y) * DashRenderer.Width + area.X + x;
-                        if (row[x] == before[p] && !seen.ContainsKey(p)) continue;
-                        if (!seen.TryGetValue(p, out var l)) seen[p] = l = new List<int>();
-                        if (l.Count == 0 || l[l.Count - 1] != row[x]) l.Add(row[x]);
+                        var bd = P.Bitmap.LockBits(area, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                        var row = new int[area.Width];
+                        for (int y = 0; y < area.Height; y++)
+                        {
+                            System.Runtime.InteropServices.Marshal.Copy(bd.Scan0 + y * bd.Stride, row, 0, area.Width);
+                            int p = (area.Y + y) * DashRenderer.Width + area.X;
+                            for (int x = 0; x < area.Width; x++, p++)
+                                if (row[x] != before[p]) shown.Add(((long)p << 32) | (uint)row[x]);
+                        }
+                        P.Bitmap.UnlockBits(bd);
                     }
-                }
-                P.Bitmap.UnlockBits(bd);
+                drawn.Clear();
             }
 
             public void Flush() { }

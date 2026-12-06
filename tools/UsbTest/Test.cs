@@ -88,6 +88,7 @@ static class UsbTestMain
 
     static int Main(string[] args)
     {
+        FrameHold.NoClock(); // (simulated time: held frames aren't spaced by the PC's clock)
         string dir = args[0];
         Directory.CreateDirectory(dir);
         if (args.Length > 1 && args[1] == "audit")

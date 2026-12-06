@@ -19,6 +19,54 @@ namespace User.FXProRpmSync
     public enum UpdateChannel { Stable, Beta }
 
     /// <summary>Update settings (part of the plugin's settings).</summary>
+    /// <summary>
+    /// The newest custom firmware build for the FX Pro, read from the firmware repo's latest release (its tag is
+    /// "build10"): so the settings page can say "your wheel runs build 9, build 10 is out" with a button to it. Nothing is
+    /// downloaded or flashed by the plugin: the button opens the release's page, and SimPro does the flashing.
+    /// </summary>
+    public static class FirmwareUpdates
+    {
+        public const string Repo = "fxunleashed/fx-unleashed-firmware";
+        /// <summary>The newest build's number, or null until a check has answered.</summary>
+        public static int? LatestBuild { get; private set; }
+        /// <summary>Where the button goes: the release's page (the file, what's new, the install steps).</summary>
+        public static string PageUrl { get; private set; } = "https://github.com/" + Repo + "/releases/latest";
+
+        /// <summary>A release's tag as a build number ("build10" -> 10), or null.</summary>
+        public static int? BuildOf(string tag)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(tag ?? "", @"^build(\d{1,4})$");
+            return m.Success ? int.Parse(m.Groups[1].Value) : (int?)null;
+        }
+
+        /// <summary>The line for a wheel on `wheelBuild` (null: unknown, or nothing newer).</summary>
+        public static string Notice(int? wheelBuild) =>
+            wheelBuild.HasValue && wheelBuild.Value >= 4 && LatestBuild.HasValue && LatestBuild.Value > wheelBuild.Value
+                ? $"Your wheel runs custom firmware build {wheelBuild}. Build {LatestBuild} is out." : null;
+
+        public static void Check()
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                using (var http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) })
+                {
+                    http.DefaultRequestHeaders.UserAgent.ParseAdd("FXUnleashed/" + Updater.CurrentVersion);
+                    http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+                    var text = http.GetStringAsync("https://api.github.com/repos/" + Repo + "/releases/latest").GetAwaiter().GetResult();
+                    var r = Newtonsoft.Json.Linq.JObject.Parse(text);
+                    var build = BuildOf((string)r["tag_name"]);
+                    if (build == null) return;
+                    LatestBuild = build;
+                    var url = (string)r["html_url"];
+                    if (!string.IsNullOrEmpty(url) && url.StartsWith("https://github.com/" + Repo + "/", StringComparison.OrdinalIgnoreCase)) PageUrl = url;
+                    SimHub.Logging.Current.Info($"[FXProRpmSync] custom firmware: build {build} is the newest published");
+                }
+            }
+            catch (Exception e) { try { SimHub.Logging.Current.Debug("[FXProRpmSync] custom firmware check: " + e.Message); } catch { } }
+        }
+    }
+
     public class UpdateSettings
     {
         /// <summary>Look for a new version at every start-up and every few hours while SimHub stays open. Nothing is installed without a click.</summary>
@@ -244,6 +292,7 @@ namespace User.FXProRpmSync
         /// </summary>
         public void CheckInBackground()
         {
+            if (plugin.Settings.Updates.AutoCheck) Task.Run(() => FirmwareUpdates.Check());
             if (CheckDue(plugin.Settings.Updates.AutoCheck, plugin.Settings.Updates.LastCheckUtc, DateTime.UtcNow, true)) Task.Run(() => CheckAsync());
             autoTimer = new System.Threading.Timer(_ =>
             {

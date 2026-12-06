@@ -1,6 +1,6 @@
 ---
 name: create-dash
-description: Create a dash for the Simagic FX Pro wheel screen (FX Unleashed, Unleashed mode) end to end, from a reference image or from a SimHub dash, and get it to run on the wheel with no flashing and low USB traffic. Use for any request to make, convert, fix or tune an FX Pro dash.
+description: Create a dash for the Simagic FX Pro wheel screen (FX Unleashed, Unleashed mode) end to end, from a reference image, a SimHub dash or an idea, and get it to run on the wheel at full frame rate. Use for any request to make, convert, fix or tune an FX Pro dash.
 argument-hint: "<reference image path | SimHub dash name> [dash name]"
 ---
 
@@ -9,14 +9,65 @@ argument-hint: "<reference image path | SimHub dash name> [dash name]"
 Input: `$ARGUMENTS`. It is either a **reference image** (a photo or mock-up of a dash) or a **SimHub dash** (a name
 from `fxdash simhub`, or a `.djson` / `.simhubdash` path). A second argument, if any, is the dash's name.
 
-The finished dash is one JSON file. It must pass four gates before you hand it over:
-1. `fxdash check` has no errors **and no warnings** (the designer shows warnings to users: a dash that ships has none);
-2. `fxdash fit-bands` changes nothing;
-3. `fxdash verify` says `"Ok": true`;
-4. the renders look right.
+The finished dash is one JSON file. It is done when **`fxdash gate DASH.json` says `"ok": true`** and its contact sheet
+(`sheet.png`, every page and overlay as the wheel draws them) looks right. One command, about half a minute for a plain
+dash, a few minutes for one with 150 overlays; it runs every check there is, side by side:
 
-Don't stop at "it renders". The wheel draws on a slow screen, and the look alone hides the things that ruin it
-(flashing text, lag).
+| Gate | What it is |
+|---|---|
+| `check` | no errors **and no warnings** (text that doesn't fit, missing glyphs, overlaps, cut labels) |
+| `fit-bands` | would change nothing |
+| `lap` | `verify`: the 120 s demo lap on a wheel without the RAM drive |
+| `demo-ram` | `verify --tiles --demo`: the wheel's own demo (overlays in turn, pages flipping) with the RAM drive |
+| `overlays`, `overlays-ram` | `verify --overlays`: every overlay brought up on every page, both kinds of wheel |
+
+`--ram` / `--no-ram` when the dash is for one kind of wheel only; `--quick` while working (shorter laps, no overlay
+sweeps); `--no-hold` to check it for plugin versions before held frames (below): **a library dash must pass that too,
+or carry a `MinPlugin` of the release that first holds frames.**
+
+Don't stop at "it renders": the look alone hides what ruins a dash on the wheel (it runs slow).
+
+## How the screen decides what a dash feels like (read this first)
+
+Three facts, all measured on the wheel. Everything else in this skill follows from them.
+
+1. **25 KB/s, 10 updates a second.** Every byte of drawing goes down USB at 25 KB/s. An update of more than ~2.5 KB
+   makes the next one late, and then *everything* on the dash is late. A dash feels slow when its updates are big, and
+   for no other reason. **Bytes are the whole game.**
+2. **The screen shows whatever is drawn so far, about every 16 ms.** Something wiped and drawn again was therefore seen
+   wiped: that was every "flash". Since 2026-12-05 the plugin sends **each update as one held frame** (`ref_stop` ...
+   `ref_star`, `Usb/FrameHold.cs`), so a half-drawn update is never shown. **A dash can no longer flash because of how
+   it is laid out.** What the old flash rules (text off lines, flat colour under values, pop-ups over whole cells,
+   take turns) still buy is bytes: each of those situations makes one element draw another again.
+3. **The plugin keeps itself inside the budget.** When the values that changed in an update would cost more than
+   `DashRenderer.FrameBudgetBytes` (1500), the ones drawn most recently keep their old look for an update or two (at
+   most `MaxWait` 3). A busy dash shows its fastest numbers a little less often instead of running slow as a whole.
+   Things that come and go (overlays, pages) are never held back: those are what can still make a frame late.
+
+So tuning a dash is one question: **which updates are big, and what makes them big?** `verify` answers it directly:
+
+| In `verify` / `gate` | Means | Do |
+|---|---|---|
+| `Fps`, `WorstSecondFps`, `WorstFrameMs` | how it runs: 10 = every update on time | the numbers to quote |
+| `WorstDrivingFrameMs`, `LateDrivingFrames` | late frames with nothing coming or going: plain driving is too dear | must be fixed (a `Problem`) |
+| `SlowFrames` (`slowestFrames`) | the slowest updates: when, `SendMs` (bytes) against `ScreenMs` (the screen's own time: pictures from RAM, smoothed shapes), what came or went, who sent the most | start here |
+| `Forced` (`drawnAgainBecauseOf`) | **A makes B draw again** though B didn't change, how often, at what cost, and where they overlap | separate them, or run `fxdash untangle` |
+| `Budgeted` (`shownLessOftenThanTheyChange`) | values the budget held back: changes a second against drawn a second | not a fault; a big gap = that value is dear (decimals, what's under it, what `Forced` says) |
+| `Traffic` | top senders: bytes and screen ms a second | the dear elements |
+| `FlashingUpdates` | 0 with held frames whatever the layout; with `--no-hold` as before | only matters for old plugin versions |
+| `ScreenBusyPercent` | the screen's own drawing time; pictures cost ~2 us a pixel (an estimate, not yet measured) | many big pictures coming and going = slow frames that bytes don't show |
+
+**60 fps.** `"FrameRate": 60` in the dash (10 by default; 15 and 30 too) runs it at 60 updates a second: same bytes
+a second, so 250 bytes of value changes a frame. It works when every change is one command that leaves the screen right
+(a number on one flat colour, a bar's step) and what moves fast is bound to built-in keys (formulas are read 10 times a
+second). Updates that draw over themselves need a held frame, and the screen shows only ~30 of those a second cleanly
+(60 held frames a second corrupted the screen on the wheel, 45 were clean). `gate`
+runs at the dash's rate: `fps` near 60, `lateDrivingFrames` 0 and few `HeldUpdates` is a dash that really runs at 60.
+Details: `docs/dash-format.md`, "Frame rate".
+
+`fxdash untangle DASH.json` takes `Forced` pairs apart by itself where it's safe (text boxes cut down to their text,
+kept only when the measured traffic falls). What it can't do needs a layout decision: move one of the two, a smaller
+font, or let them take turns.
 
 ## 0. Setup
 
@@ -135,6 +186,11 @@ Then go on at 2.
    ```
 
 ## 2. The rules
+
+**Read these as traffic rules.** With held frames none of them is needed to stop flashing any more; each one is here
+because breaking it makes elements draw each other again, and that is bytes (the "flash" in the stories below is what it
+looked like before 2026-12-05, and still does on older plugin versions). Don't apply them blindly to a dash whose gate
+is already green: fix what `verify` names.
 
 The screen is a serial display fed at **25 KB/s**. It draws text in **its own fonts**, and redraws a changing value
 by sending new drawing commands. Everything the renderer does is built around that. These rules are what separates a
@@ -264,14 +320,25 @@ RAM and no colour reduction (docs/screen-ram.md, "Ovals and rounded boxes"):
 ## 3. Check and fix: the loop
 
 ```
+$FX gate dash.json --quick > gate.json            # while working: check, fit-bands, a short lap, a short demo, the sheet
+$FX untangle dash.json                            # what gate lists under drawnAgainBecauseOf, taken apart where safe
+$FX fit-bands dash.json                           # when gate says fit-bands would change something
+$FX gate dash.json > gate.json                    # before handing over: everything, overlay sweeps included
+```
+
+Read `gate.json` top down: `problems` (each names its gate), then `slowestFrames` and `drawnAgainBecauseOf`. The full
+result of each gate is in `<dash>.gate/<gate>.json`, the pictures in `<dash>.gate/sheet.png`: **look at the sheet every
+time**, it shows every overlay and page at once. Fix the dearest thing first, run `gate --quick` again. The single
+commands the gate runs, for digging into one of them:
+
+```
 $FX check dash.json --pad 10,20 > check.json      # errors: text that doesn't fit, missing glyphs, off-screen...
-$FX fit-bands dash.json                           # nudges values or picks a slightly smaller font so text rows
-                                                  # clear border lines; rewrites the file, lists changes
 $FX verify dash.json > verify.json                # 120 s demo lap on a simulated wheel (exit 1 if not ok)
-$FX verify dash.json --overlays --tiles > v2.json # then every overlay in turn on every page, as on a wheel with
+$FX verify dash.json --overlays --tiles > v2.json # every overlay in turn on every page, as on a wheel with
                                                   # the RAM patch; drop --tiles for a wheel without it
 $FX verify dash.json --tiles --demo --seconds 300 > v3.json   # exactly the wheel's demo: the lap with the overlays
                                                   # taking turns, several at once as it happens there
+$FX render dash.json o.png --mode demo --overlay K --tiles    # one overlay (its number from the sheet) full size
 ```
 
 **Run the long ones in the background, in parallel** (one `fxdash` per command, each to its own file): the overlay
@@ -548,12 +615,14 @@ What fills it, and what doesn't help:
 ## 4. Look at it
 
 ```
+$FX sheet dash.json sheet.png                           # everything it can show, in one picture (gate makes it too)
 $FX render dash.json preview.png                        # designer view: preview texts, pop-ups hidden
 $FX render dash.json demo.png --mode demo --seconds 97  # after a simulated lap (lap times, delta set)
 ```
 
-`fxdash render` draws every text after all shapes, so a copy with an overlay forced on shows the dash's texts over it.
-To see an overlay as the wheel draws it (and the ignition screens, pop-ups...): `fxdash serve --port 8897` in the
+To see one overlay as the wheel draws it (ignition screens, pop-ups...): `fxdash render dash.json o.png --mode demo
+--overlay K --tiles` (K from the sheet's captions; never force an overlay by editing a copy of the dash: `render`
+draws that copy's texts after all shapes, over the overlay). The same over HTTP: `fxdash serve --port 8897` in the
 background, `POST /api/overlays` (body: the dash) for the overlay numbers, then `POST
 /api/render?mode=demo&seconds=97&overlay=K&tiles=1` (drop `tiles` for a wheel without the RAM patch: pictures drawn
 with rectangles in `MaxColors`). Stop the server before rebuilding fxdash (it locks the exe).

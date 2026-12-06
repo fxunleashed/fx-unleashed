@@ -35,6 +35,11 @@ namespace User.FXProRpmSync
         object LibraryInstall(string kind, string id);
         /// <summary>Screen RAM drive: status; "waits" (arm/packet/done ms) or "clear" (developer hooks for tuning).</summary>
         object Ram(string op, int? arm, int? packet, int? done, int? budgetKb = null, int? overhead = null);
+        object Link(bool? compact, bool probe, bool identify, int? speed);
+        object Stress(double seconds, string kind);
+        void ForceFps(int fps);
+        void PretendBuild(int build);
+        void SetGate(bool on);
         /// <summary>SimHub properties by name, as SimHub has them now (TimeSpans in seconds).</summary>
         object Props(string[] names);
         /// <summary>A SimHub formula evaluated now with SimHub's own engine: {value, type} or {error}.</summary>
@@ -250,6 +255,8 @@ namespace User.FXProRpmSync
             ("POST", "/api/import", "body = {name|path, screen?, images?, colors?, maxSeconds?, fitWidth?, fitHeight?}: convert a SimHub dash -> {dash, report, check}"),
             ("GET", "/api/wheel", "wheel status (plugin only)"),
             ("POST", "/api/wheel/show[?left=L&top=T&page=N&pages=A,B,C,D&overlay=K]", "body = dash: show it on the wheel now, on page N (or page A of set 1, B of set 2...), with overlay K shown (plugin only)"),
+            ("GET", "/api/wheel/link[?compact=0|1&rate=BYTES&probe=1&identify=1&speed=512000|921600]", "wheel patch build 10: compact screen commands on/off and the pace of the text the wheel writes (rate, bytes a second), the wheel's counters (commands expanded / skipped, bytes waiting for the screen), what the screen answered, and with probe=1 the time the screen took to answer a command (how far behind it is); identify=1 asks the screen what it is (its `connect` answer: model, firmware version, flash size)"),
+            ("GET", "/api/wheel/frames[?hold=0|1&slice=BYTES&budget=BYTES&wait=N&fill=0|1&fps=0|15|30|60]", "how dash updates go to the wheel, live: each update held as one frame (hold), the bytes of value changes one update may send (budget, 0 = off) and how many updates a change may wait, USB reports sent full (fill). For trying on the wheel; not saved"),
             ("POST", "/api/overlays", "body = dash: its overlays (sets of conditions elements share): index, name, elements, conditions, parent"),
             ("POST", "/api/pictures", "body = dash: what it keeps on the screen's RAM drive for shapes that come and go (bytes, variants)"),
             ("POST", "/api/take-turns", "body = dash: values and bars half under an overlay hide while it shows; returns changes and the elements"),
@@ -431,6 +438,55 @@ namespace User.FXProRpmSync
                 int? Q(string k) => r.Q(k) == null ? (int?)null : r.QI(k, 0);
                 string op = path.EndsWith("/waits") ? "waits" : path.EndsWith("/clear") ? "clear" : path.EndsWith("/budget") ? "budget" : null;
                 return Json(host.Ram(op, Q("arm"), Q("packet"), Q("done"), Q("kb"), Q("overhead")));
+            }
+            if (path == "/api/wheel/link")
+            {
+                // wheel patch build 10: the link to the screen (compact commands on/off and their pace, the wheel's counters,
+                // what the screen answered, and a timed answer)
+                if (host == null) return Json(new { error = "the wheel is only available when the designer runs in SimHub" }, 400);
+                if (r.Q("rate") != null) FxHostScreen.CompactRate = Math.Max(10000, Math.Min(90000, r.QI("rate", 44000)));
+                // as=9: the wheel treated as patch build 9 (what most users have) until as=0; the session starts again
+                if (r.Q("gate") != null) { host.SetGate(r.QI("gate", 1) != 0); return Json(new { screenGate = r.QI("gate", 1) != 0 }); }
+                if (r.Q("as") != null) { host.PretendBuild(r.QI("as", 0)); return Json(new { treatedAsBuildAtMost = r.QI("as", 0) }); }
+                return Json(host.Link(r.Q("compact") == null ? (bool?)null : r.QI("compact", 1) != 0, r.QI("probe", 0) != 0, r.QI("identify", 0) != 0, r.Q("speed") == null ? (int?)null : r.QI("speed", 512000)));
+            }
+            if (path == "/api/wheel/stress")
+            {
+                // a measured burst of drawing: what goes out a second, what the wheel skipped, how far behind the screen ends up
+                if (host == null) return Json(new { error = "the wheel is only available when the designer runs in SimHub" }, 400);
+                return Json(host.Stress(r.QD("seconds", 5), r.Q("kind")));
+            }
+            if (path == "/api/wheel/frames")
+            {
+                // how dash updates go to the wheel, live (this session; for trying on the wheel): each update held as one
+                // frame, the bytes of value changes an update may send, USB reports sent full
+                if (r.Q("hold") != null) FrameHold.Enabled = r.QI("hold", 1) != 0;
+                if (r.Q("reassert") != null) FxHostScreen.Reassert = r.QI("reassert", 1) != 0;
+                // cells: only the changed characters of a number are drawn again
+                if (r.Q("cells") != null) DashRenderer.CellText = r.QI("cells", 1) != 0;
+                if (r.Q("slice") != null) FrameHold.SliceBytes = Math.Max(500, r.QI("slice", 8000));
+                if (r.Q("budget") != null) DashRenderer.FrameBudgetBytes = Math.Max(0, r.QI("budget", 1500));
+                if (r.Q("wait") != null) DashRenderer.MaxWait = Math.Max(0, r.QI("wait", 3));
+                if (r.Q("fill") != null) FxHostScreen.FillReports = r.QI("fill", 1) != 0;
+                if (r.Q("fps") != null && host != null) host.ForceFps(r.QI("fps", 0));
+                // atoms: small updates between com_stop and com_star instead of a held frame; raw: small pictures as raw pixels; once: what an update draws only to draw over is left out
+                if (r.Q("atoms") != null) FrameHold.Atoms = r.QI("atoms", 1) != 0;
+                if (r.Q("atombytes") != null) FrameHold.AtomBytes = Math.Max(100, Math.Min(2500, r.QI("atombytes", 1500)));
+                if (r.Q("raw") != null) ScreenTiles.RawBands = r.QI("raw", 1) != 0;
+                if (r.Q("probe") != null)
+                {
+                    UsbController.GateProbe = r.QI("probe", 0) != 0;
+                    UsbController.ProbeUpdates = UsbController.ProbeCommands = UsbController.ProbeSlow = 0;
+                    UsbController.ProbeRealMs = UsbController.ProbeModelMs = UsbController.ProbeSlowRealMs = UsbController.ProbeSlowModelMs = 0;
+                }
+                if (r.Q("pace") != null) FxHostScreen.PacePictures = r.QI("pace", 1) != 0;
+                if (r.Q("once") != null) FrameHold.WriteOnce = r.QI("once", 1) != 0;
+                return Json(new { hold = FrameHold.Enabled, sliceBytes = FrameHold.SliceBytes, budgetBytes = DashRenderer.FrameBudgetBytes, maxWait = DashRenderer.MaxWait, fillReports = FxHostScreen.FillReports, forcedFps = DashDefinition.RateOverride,
+                                  atoms = FrameHold.Atoms, atomBytes = FrameHold.AtomBytes, rawPictures = ScreenTiles.RawBands, pacePictures = FxHostScreen.PacePictures, writeOnce = FrameHold.WriteOnce, bareBytes = FrameHold.BareBytes,
+                                  atomsSent = FrameHold.AtomFrames, dashUpdates = UsbController.DashUpdatesTotal, dashRate = UsbController.DashRateNow, formulas = UsbController.FormulaCount, formulaRoundMs = Math.Round(UsbController.FormulaRoundMs), at = DateTime.UtcNow.ToString("HH:mm:ss.fff"),
+                                  probe = !UsbController.GateProbe ? null : new { updates = UsbController.ProbeUpdates, commandsEach = UsbController.ProbeUpdates == 0 ? 0 : Math.Round((double)UsbController.ProbeCommands / UsbController.ProbeUpdates, 1),
+                                      realMsEach = UsbController.ProbeUpdates == 0 ? 0 : Math.Round(UsbController.ProbeRealMs / UsbController.ProbeUpdates, 2), modelMsEach = UsbController.ProbeUpdates == 0 ? 0 : Math.Round(UsbController.ProbeModelMs / UsbController.ProbeUpdates, 2),
+                                      slow = UsbController.ProbeSlow, slowRealMs = UsbController.ProbeSlow == 0 ? 0 : Math.Round(UsbController.ProbeSlowRealMs / UsbController.ProbeSlow, 1), slowModelMs = UsbController.ProbeSlow == 0 ? 0 : Math.Round(UsbController.ProbeSlowModelMs / UsbController.ProbeSlow, 1) }, screenWaits = FxHostScreen.ScreenWaits, screenWaitMs = (long)FxHostScreen.ScreenWaitMs, commandsDropped = FrameHold.Dropped, fillsCut = FrameHold.Cut, bytesSaved = FrameHold.SavedBytes });
             }
             if (path == "/api/wheel/gif")
             {

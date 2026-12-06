@@ -319,8 +319,205 @@ static class WorkstreamTests
                 var extra = Newtonsoft.Json.JsonConvert.DeserializeObject<DashElement>(J(speed)); extra.Name = "extra " + i; extra.Y = 100 + i * 40; extra.Bind = "rpm";
                 worse.Elements.Add(extra);
             }
+            // every command shown as it comes (before updates were held as frames): values over other elements flash
+            FrameHold.Enabled = false;
             var bad = DashVerify.Run(worse, 10, 20, 20);
-            Check("T: values drawn over other elements flash (the panel's red gate)", !bad.Ok && bad.FlashingUpdates > 0, $"{bad.FlashingUpdates} of {bad.Updates} flash");
+            FrameHold.Enabled = true;
+            Check("T: values drawn over other elements flash without held frames (the panel's red gate)", !bad.Ok && bad.FlashingUpdates > 0 && !bad.HeldFrames, $"{bad.FlashingUpdates} of {bad.Updates} flash");
+            // the same dash with each update sent as one frame: nothing half drawn is shown, and verify says who makes whom draw again
+            var held = DashVerify.Run(worse, 10, 20, 20);
+            Check("T: held frames: the same dash doesn't flash", held.HeldFrames && held.FlashingUpdates == 0, $"{held.FlashingUpdates} of {held.Updates} flash");
+            // a fixed label over the speed number: drawn again at every change of the number, and verify says so
+            var over = DashTools.Parse(System.IO.File.ReadAllText(examplePath));
+            var sp = over.Elements.First(e => e.Type == "value" && e.Bind == "speed");
+            over.Elements.Add(new DashElement { Type = "label", Name = "on top", Text = "KM", X = sp.X + 24, Y = sp.Y + sp.H / 2 - 8, W = 40, H = 16, Font = 10, Color = "#FF0000", Visible = new System.Collections.Generic.List<string> { "ncalc:true" } });
+            var forcedRun = DashVerify.Run(over, 10, 20, 20);
+            Check("T: what makes what draw again is named (a label over a changing number)",
+                forcedRun.Forced.Any(f => f.Redrawn.Contains("on top") && f.By.Contains(sp.Name ?? "speed") && f.BytesPerSecond > 0 && f.TimesPerSecond > 1),
+                string.Join("; ", forcedRun.Forced.Select(f => $"{f.Redrawn} by {f.By} {f.TimesPerSecond}/s {f.BytesPerSecond} B/s")));
+            // an update is one frame: ref_stop first, ref_star last, never nested; one command alone goes without
+            var rec = new HoldRecorder();
+            var hr = new DashRenderer(rec, worse, 10, 20);
+            hr.DrawAll();
+            var hdemo = new UsbDemo(worse) { BudgetMs = null };
+            bool paired = true; int frames = 0, bare = 0;
+            for (int k = 1; k <= 300; k++)
+            {
+                var hv = hdemo.Step(1 / 30.0);
+                if (k % 3 != 0) continue;
+                rec.Commands.Clear();
+                hr.Update(hv, k / 30.0);
+                var c = rec.Commands;
+                if (c.Count == 0) continue;
+                // (small ones as an atom, com_stop ... com_star: FrameHold.Atoms)
+                bool Open(string x) => x == "ref_stop" || x == "com_stop";
+                bool Close(string x) => x == "ref_star" || x == "com_star";
+                int stops = c.Count(Open), stars = c.Count(Close);
+                if (stops == 0 && stars == 0) { bare++; continue; }
+                frames++;
+                paired &= stops == 1 && stars == 1 && Open(c[0]) && Close(c[c.Count - 1]) && c.Count >= 4 && (c[0] == "com_stop") == (c[c.Count - 1] == "com_star");
+            }
+            Check("T: held frames: an update that draws over itself is one frame (com_stop ... com_star when small, ref_stop ... ref_star), never nested", paired && frames > 0, $"{frames} frames, {bare} bare");
+            {
+                // what an update draws only to draw over is left out, and a fill partly under later commands is cut
+                System.Collections.Generic.List<string> Sent(params string[] cmds)
+                {
+                    var r2 = new HoldRecorder(); var fh = new FrameHold(r2) { IgnoreClock = true };
+                    fh.Begin(); foreach (var x in cmds) fh.Cmd(x); fh.End();
+                    return r2.Commands.ToList();
+                }
+                var once = Sent("fill 10,10,50,20,0", "fill 0,0,100,100,31");
+                Check("T: write once: a fill wholly under a later one isn't sent", once.Count == 1 && once[0] == "fill 0,0,100,100,31", string.Join(" | ", once));
+                var cut = Sent("fill 0,0,100,40,0", "xstr 20,0,60,40,10,65535,0,1,1,1,\"88\"");
+                Check("T: write once: a fill under a text with its own background is cut to what stays seen, and needs no frame",
+                    cut.Count == 3 && cut.Contains("fill 0,0,20,40,0") && cut.Contains("fill 80,0,20,40,0") && !cut.Any(x => x.EndsWith("_stop")), string.Join(" | ", cut));
+                var apart = Sent("fill 0,0,10,10,0", "fill 20,0,10,10,0");
+                Check("T: commands that don't touch go as they are", apart.Count == 2 && apart[0] == "fill 0,0,10,10,0", string.Join(" | ", apart));
+                Check("T: atoms are off unless switched on (they froze the screen twice on 2026-12-05)", !FrameHold.Atoms);
+                var noAtom = Sent("fill 0,0,100,40,0", "xstr 20,0,60,40,10,65535,0,1,1,3,\"88\"");
+                Check("T: with atoms off, an update that draws over itself is a held frame", noAtom.Count == 4 && noAtom[0] == "ref_stop" && noAtom[3] == "ref_star", string.Join(" | ", noAtom));
+                FrameHold.Atoms = true;
+                var overText = Sent("fill 0,0,100,40,0", "xstr 20,0,60,40,10,65535,0,1,1,3,\"88\"");
+                Check("T: text without a background over a fill of the same update: an atom (com_stop, the two, com_star)",
+                    overText.Count == 4 && overText[0] == "com_stop" && overText[3] == "com_star" && overText[1].StartsWith("fill ") && overText[2].StartsWith("xstr "), string.Join(" | ", overText));
+                // a link that can't vouch for the screen's buffer (any wheel before patch build 11): a held frame, never an atom
+                var blind = new HoldRecorder { Vouch = false }; var bfh = new FrameHold(blind) { IgnoreClock = true };
+                bfh.Begin(); bfh.Cmd("fill 0,0,100,40,0"); bfh.Cmd("xstr 20,0,60,40,10,65535,0,1,1,3,\"88\""); bfh.End();
+                var held2 = blind.Commands.ToList();
+                Check("T: a link that can't vouch for the screen's buffer gets a held frame, never an atom", held2.Count == 4 && held2[0] == "ref_stop" && held2[3] == "ref_star", string.Join(" | ", held2));
+                var big = new System.Collections.Generic.List<string>();
+                for (int k = 0; k < 80; k++) big.Add($"fill {k * 5},0,10,10,{k}");
+                var bigSent = Sent(big.ToArray());
+                Check("T: an update too big for an atom is held with ref_stop (the screen's buffer is 4 KB)", bigSent[0] == "ref_stop" && bigSent[bigSent.Count - 1] == "ref_star" && !bigSent.Contains("com_stop"), bigSent.Count + " commands, first " + bigSent[0]);
+                FrameHold.Atoms = false;
+                // raw pictures: the same pixels as the JPEG they're made from, size known, drawn by the preview
+                using (var bmp = new System.Drawing.Bitmap(40, 24))
+                {
+                    using (var g = System.Drawing.Graphics.FromImage(bmp)) { g.Clear(System.Drawing.Color.FromArgb(30, 60, 90)); g.FillRectangle(System.Drawing.Brushes.OrangeRed, 5, 5, 20, 10); }
+                    var jt = ScreenTiles.MakeFrom(bmp, new System.Drawing.Rectangle(100, 50, 40, 24), 95);
+                    var rt = ScreenTiles.RawPicture(jt);
+                    bool same = rt != null && rt.Jpeg.Length == 32 + 40 * 24 * 2 && ScreenTiles.IsRaw(rt.Jpeg) && ScreenTiles.IsRawName(rt.Name) && !ScreenTiles.IsRawName(jt.Name)
+                                && ScreenTiles.SizeOf(rt.Name) == new System.Drawing.Size(40, 24) && ScreenTiles.SizeOf(jt.Name) == new System.Drawing.Size(40, 24);
+                    int worst = 0;
+                    if (same)
+                        using (var a = ScreenTiles.Decode(jt.Jpeg)) using (var b = ScreenTiles.Decode(rt.Jpeg))
+                            for (int y = 0; y < 24; y++) for (int x = 0; x < 40; x++)
+                            {
+                                var p = a.GetPixel(x, y); var q = b.GetPixel(x, y);
+                                worst = System.Math.Max(worst, System.Math.Max(System.Math.Abs(p.R - q.R), System.Math.Max(System.Math.Abs(p.G - q.G), System.Math.Abs(p.B - q.B))));
+                            }
+                    Check("T: a raw picture: the screen's container, the JPEG's pixels to within RGB565, its size known by name", same && worst <= 8, $"worst channel difference {worst}");
+                    // (measured on the wheel 2026-12-05: a raw picture is no faster than its JPEG, so they aren't used)
+                    Check("T: raw pictures are off: measured no faster than a JPEG", !ScreenTiles.RawBands && rt != null
+                        && ScreenModel.Seconds(ScreenTiles.Ramv(rt, 0, 0), ScreenTiles.SizeOf) >= 0.8 * ScreenModel.Seconds(ScreenTiles.Ramv(jt, 0, 0), ScreenTiles.SizeOf));
+                }
+            }
+            // the frame budget: a dash that wants more than fits an update holds its freshest values back, never the others
+            int keepBudget = DashRenderer.FrameBudgetBytes;
+            DashRenderer.FrameBudgetBytes = 0;
+            var free = DashVerify.Run(worse, 10, 20, 20);
+            DashRenderer.FrameBudgetBytes = 300;
+            var tight = DashVerify.Run(worse, 10, 20, 20);
+            DashRenderer.FrameBudgetBytes = keepBudget;
+            Check("T: frame budget: off, nothing waits", free.Budgeted.Count == 0);
+            Check("T: frame budget: tight, values wait their turn and the drawing still ends right", tight.Budgeted.Count > 0 && tight.RedrawMismatch == null && tight.AvgBytesPerSecond < free.AvgBytesPerSecond,
+                $"{tight.Budgeted.Count} waited, {free.AvgBytesPerSecond} -> {tight.AvgBytesPerSecond} B/s, {tight.RedrawMismatch}");
+            Check("T: frame budget: nothing waits longer than MaxWait updates", tight.Budgeted.All(b => b.DrawnPerSecond * (DashRenderer.MaxWait + 1) >= b.ChangesPerSecond - 0.3),
+                string.Join(", ", tight.Budgeted.Select(b => $"{b.Element} {b.DrawnPerSecond}/{b.ChangesPerSecond}")));
+            // compact screen commands (wheel patch build 10): every command a dash sends, encoded, cut into reports and
+            // expanded as the wheel does, is the same text again; and it is much shorter on the wire
+            {
+                var crec = new HoldRecorder();
+                long text = 0, wire = 0; int reports = 0, cmds = 0; bool sameText = true, whole = true; string firstBad = null;
+                var codec = new CompactCodec();
+                var slots = new byte[CompactCodec.Slots * CompactCodec.SlotBytes];
+                var pendingReport = new System.Collections.Generic.List<byte>();
+                var expected = new System.Collections.Generic.List<byte>();
+                var got = new System.Collections.Generic.List<byte>();
+                var vectors = new System.Collections.Generic.List<string>();
+                void SendReport()
+                {
+                    if (pendingReport.Count == 0) return;
+                    var rep = pendingReport.ToArray();
+                    var outp = CompactCodec.Expand(rep, rep.Length, slots);
+                    got.AddRange(outp);
+                    if (vectors.Count < 4000) vectors.Add(System.BitConverter.ToString(rep).Replace("-", "") + " " + System.BitConverter.ToString(outp).Replace("-", ""));
+                    wire += rep.Length; reports++; pendingReport.Clear();
+                }
+                foreach (var dd in new[] { worse, BuiltInDashes.MustangGt3() })
+                {
+                    var cr = new DashRenderer(crec, dd, 10, 20);
+                    cr.DrawAll();
+                    var cdemo = new UsbDemo(dd) { BudgetMs = null };
+                    for (int k = 1; k <= 900; k++) { var cv = cdemo.Step(1 / 30.0); if (k % 3 == 0) cr.Update(cv, k / 30.0); }
+                }
+                foreach (var cmd in crec.Commands)
+                {
+                    cmds++; text += cmd.Length + 3;
+                    foreach (char ch in cmd) expected.Add((byte)ch);
+                    expected.Add(0xFF); expected.Add(0xFF); expected.Add(0xFF);
+                    foreach (var op in codec.Encode(cmd))
+                    {
+                        whole &= op.Length <= CompactCodec.MaxReport;
+                        if (pendingReport.Count + op.Length > CompactCodec.MaxReport) SendReport();
+                        pendingReport.AddRange(op);
+                    }
+                }
+                SendReport();
+                sameText = expected.Count == got.Count;
+                for (int k = 0; sameText && k < expected.Count; k++) if (expected[k] != got[k]) { sameText = false; firstBad = "byte " + k; }
+                Check("T: compact commands: encoded, cut into reports and expanded, a dash's commands are the same text", sameText && whole && cmds > 2000, $"{cmds} commands, {firstBad}");
+                Check("T: compact commands: under half the bytes on the wire", wire * 2 < text, $"{text} B of text in {wire} B ({(double)text / wire:0.00}x), {reports} reports");
+                // an arc gauge: a vertical bar bent sideways, its colour by place along it, drawn with rectangles
+                {
+                    var arc = new DashElement { Type = "bar", Name = "arc", X = 100, Y = 60, W = 60, H = 300, Orientation = "vertical", Bind = "rpm", Min = 0, Max = 8000, Color = "#22C55E", Fill = "#0E131B", Bulge = -36,
+                        PositionStops = new System.Collections.Generic.List<ColorStop> { new ColorStop { Value = 0, Color = "#22C55E" }, new ColorStop { Value = 100, Color = "#FF0040" } } };
+                    var ad = new DashDefinition { Id = "arc-test", Name = "arc", Elements = { arc } };
+                    using (var ps = new PreviewScreen())
+                    {
+                        var ar = new DashRenderer(ps, ad, 0, 0); ar.DrawAll();
+                        var av = new DashValues(); av.Set("rpm", 4000); ar.Update(av, 0.1);
+                        var bmp = ps.Bitmap;
+                        // the middle of its height: the band stands at the box's left (bulge to the left), the box's right side is untouched
+                        var mid = bmp.GetPixel(100 + 5, 60 + 150 + 5); var midRight = bmp.GetPixel(100 + 55, 60 + 150 + 5);
+                        // its ends: the band stands at the box's right
+                        var low = bmp.GetPixel(100 + 55, 60 + 297); var lowLeft = bmp.GetPixel(100 + 5, 60 + 297); var top = bmp.GetPixel(100 + 55, 60 + 2);
+                        Check("T: arc gauge: the band bows to the left in the middle and stands right at its ends", (mid.R + mid.G + mid.B) > 60 && midRight.ToArgb() == lowLeft.ToArgb() && (low.G > 150 && low.R < 90), $"mid {mid}, right of it {midRight}, bottom {low}");
+                        Check("T: arc gauge: lit below its level in its place's colour, its empty colour above", low.G > 150 && top.R < 40 && top.G < 40 && top.B < 60, $"bottom {low}, top {top}");
+                        long b0 = ps.Bytes; av.Set("rpm", 4100); ar.Update(av, 0.2); long step = ps.Bytes - b0;
+                        using (var full = new PreviewScreen()) { var fr = new DashRenderer(full, ad, 0, 0); fr.DrawAll(); fr.Update(av, 0.2); Check("T: arc gauge: after a change of level the screen is what a full redraw draws", PagesTests.Same(ps, full)); }
+                        Check("T: arc gauge: a small change of level sends a few rectangles", step > 0 && step < 200, step + " B");
+                    }
+                }
+                // only the changed characters of a number drawn again: the screen ends up the same, with less sent
+                {
+                    bool keepCells = DashRenderer.CellText; long savedBefore = DashRenderer.CellCharsSaved;
+                    int differ = 0, looks = 0; long onBytes = 0, offBytes = 0;
+                    try
+                    {
+                        foreach (var dd in new[] { BuiltInDashes.MustangGt3(), BundledDashes.All().FirstOrDefault(x => x.Id != null && x.Id.Contains("apex")) ?? BuiltInDashes.MustangGt3() })
+                            using (var on = new PreviewScreen()) using (var off = new PreviewScreen())
+                            {
+                                DashRenderer.CellText = true; var ron = new DashRenderer(on, dd, 10, 20); ron.DrawAll();
+                                DashRenderer.CellText = false; var roff = new DashRenderer(off, dd, 10, 20); roff.DrawAll();
+                                var cdemo = new UsbDemo(dd) { BudgetMs = null };
+                                for (int k = 1; k <= 1200; k++)
+                                {
+                                    var cv = cdemo.Step(1 / 60.0);
+                                    long b0 = on.Bytes; DashRenderer.CellText = true; ron.Update(cv, k / 60.0); onBytes += on.Bytes - b0;
+                                    b0 = off.Bytes; DashRenderer.CellText = false; roff.Update(cv, k / 60.0); offBytes += off.Bytes - b0;
+                                    if (k % 20 == 0) { looks++; if (!PagesTests.Same(on, off)) differ++; }
+                                }
+                            }
+                    }
+                    finally { DashRenderer.CellText = keepCells; }
+                    Check("T: changed characters only: the screen shows the same as with whole texts", differ == 0 && looks > 50, $"{differ} of {looks} looks differ");
+                    Check("T: changed characters only: it is used, and fewer bytes go out", DashRenderer.CellCharsSaved > savedBefore + 500 && onBytes < offBytes, $"{DashRenderer.CellCharsSaved - savedBefore} characters left out, {onBytes} B against {offBytes} B; not used because: {string.Join(",", DashRenderer.CellWhy)}");
+                }
+                System.Console.WriteLine($"      compact: {text} B of text as {wire} B on USB = {(double)text / wire:0.00}x; {reports} reports for {cmds} commands");
+                // the same reports for the firmware's own check (FXProDashes tools/fw/emu_vectors.py runs the patched image on them)
+                System.IO.File.WriteAllLines(System.IO.Path.Combine(System.AppDomain.CurrentDomain.BaseDirectory, "compact-vectors.txt"), vectors);
+            }
         }
         var plain = d.Clone();
         Check("T: fit-bands changes nothing on a dash that passes", DashTools.FitTextBands(plain).Count == 0);
@@ -435,6 +632,16 @@ static class WorkstreamTests
     static string SimHubDir() => System.Environment.GetEnvironmentVariable("SIMHUB_INSTALL_PATH") ?? @"C:\Program Files (x86)\SimHub";
 
     /// <summary>Feeds ScreenMirror the way FxHostScreen does and checks what the mirror page would get.</summary>
+    sealed class HoldRecorder : IScreenSink, IAtomGate
+    {
+        /// <summary>As a link that knows the screen has room (wheel patch build 11).</summary>
+        public bool Vouch = true;
+        public bool AtomRoom(int bytes) => Vouch;
+        public readonly System.Collections.Generic.List<string> Commands = new System.Collections.Generic.List<string>();
+        public void Cmd(string cmd) => Commands.Add(cmd);
+        public void Flush() { }
+    }
+
     sealed class MirrorSink : IScreenSink
     {
         public void Cmd(string c) => ScreenMirror.Cmd(c);

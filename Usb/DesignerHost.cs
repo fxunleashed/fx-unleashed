@@ -74,6 +74,15 @@ namespace User.FXProRpmSync
             return u.RamInfo();
         }
 
+        public object Link(bool? compact, bool probe, bool identify, int? speed) => (Usb ?? throw new Exception("USB mode isn't running")).LinkInfo(compact, probe, identify, speed);
+
+        public void SetGate(bool on) { UsbController.GateOverride = on; Usb?.Reprobe(); }
+        public void PretendBuild(int build) { UsbController.MaxBuild = build > 0 ? build : int.MaxValue; Usb?.Reprobe(); }
+
+        public void ForceFps(int fps) { plugin.Settings.Usb.ForceFrameRate = fps <= 10 ? 0 : fps; plugin.SaveSettings(); }
+
+        public object Stress(double seconds, string kind) => (Usb ?? throw new Exception("USB mode isn't running")).Stress(seconds, kind);
+
         public void Demo(string dash)
         {
             var u = Usb ?? throw new Exception("USB mode isn't running");

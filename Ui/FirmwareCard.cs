@@ -27,7 +27,11 @@ namespace User.FXProRpmSync
 
         private readonly TextBlock memState, simproState, recoverSpeedText, fullState;
         private readonly CheckBox ack;
-        private readonly Button turnOn, turnOff, recover, updateMode, addFull, writeFull;
+        private readonly Button turnOn, turnOff, recover, updateMode, addFull, writeFull, getFull, repair;
+        // the repair run: the whole image, then picture memory, with one question at the start
+        private bool repairChain;
+        private Action afterPower;
+        private int repairSpeed = 512000;
         private readonly Button[] pings;
         private readonly Expander recovery;
         private volatile bool busy;
@@ -116,6 +120,14 @@ namespace User.FXProRpmSync
             var rec = new StackPanel();
             rec.Children.Add(Theme.Note("For a screen that stays white, shows \"Data ERROR!\" or no dash after an upload, while the wheel itself " +
                 "(buttons, lights) works. It puts Simagic's header back.", new Thickness(0, 4, 0, 8)));
+            rec.Children.Add(Theme.Note("The quick way: the plugin does every step below for you. It gets Simagic's 1.3.11 screen image, writes the whole of it " +
+                "(about 11 minutes), then turns picture memory on. Use it for a screen that shows no dash after an upload, and for one that answers " +
+                "\"Update Failed\" to picture memory.", new Thickness(0, 0, 0, 6)));
+            var repairRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
+            repair = Theme.Btn("Repair the screen for me", () => Repair(true), primary: true);
+            repairRow.Children.Add(repair);
+            rec.Children.Add(repairRow);
+            rec.Children.Add(Theme.Note("Or step by step:", new Thickness(0, 0, 0, 6)));
             rec.Children.Add(StepLine("1", "Switch the base off and unplug the wheel's USB for a few seconds, then start it again (base on, USB in)."));
             rec.Children.Add(StepLine("2", "Find the speed the screen listens at: try each. The right one turns the screen red and dips its backlight for 4 seconds."));
             var pingRow = new WrapPanel { Margin = new Thickness(36, 0, 0, 8) };
@@ -137,8 +149,8 @@ namespace User.FXProRpmSync
 
             // ----- the whole image: support only (a screen whose image isn't the recorded one) -----
             var full = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
-            full.Children.Add(new TextBlock { Text = "Whole screen image (from support)", FontFamily = Theme.Display, FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = Theme.Text });
-            full.Children.Add(Theme.Note("Only with a screen image file sent to you by FX Unleashed support, for a screen that answers \"Update Failed\" to every " +
+            full.Children.Add(new TextBlock { Text = "Whole screen image", FontFamily = Theme.Display, FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = Theme.Text });
+            full.Children.Add(Theme.Note("For a screen that answers \"Update Failed\" to every " +
                 "picture-memory upload: its image isn't the one the plugin's header is made for. This writes Simagic's whole 1.3.11 screen image, the one " +
                 "the header is made for: about 11 minutes (22 at 115200). Afterwards, picture memory is turned on as usual. It is also the recovery if this " +
                 "upload itself is interrupted: power-cycle the wheel, find the speed (step 2), pick it (step 3) and write the whole image again.",
@@ -146,7 +158,9 @@ namespace User.FXProRpmSync
             fullState = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = Theme.Text, Margin = new Thickness(0, 0, 0, 8) };
             full.Children.Add(fullState);
             var fullRow = new WrapPanel();
-            addFull = Theme.Btn("Add the file from support...", AddFullImage);
+            getFull = Theme.Btn("Download the screen image", () => GetFullImage(null));
+            fullRow.Children.Add(getFull);
+            addFull = Theme.Btn("Add it from a file...", AddFullImage);
             writeFull = Theme.Btn("Write the whole image", () => Flash("full", recoverSpeed));
             fullRow.Children.Add(addFull);
             fullRow.Children.Add(writeFull);
@@ -213,9 +227,11 @@ namespace User.FXProRpmSync
             turnOff.IsEnabled = can && on != false;
             recover.IsEnabled = can;
             bool hasFull = img != null && img.HasFullImage;
-            fullState.Text = img == null ? "" : hasFull ? $"✓ Screen image {img.Id} added and checked." : "No screen image file added.";
+            fullState.Text = img == null ? "" : hasFull ? $"✓ Screen image {img.Id} is on this PC, checked byte for byte." : "The screen image isn't on this PC yet (9 MB download).";
             fullState.Visibility = fullState.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             addFull.IsEnabled = !busy && !FlowActive && img != null;
+            getFull.IsEnabled = !busy && !FlowActive && img != null && !hasFull;
+            repair.IsEnabled = can;
             writeFull.IsEnabled = can && hasFull;
             foreach (var p in pings) p.IsEnabled = !busy && !FlowActive && img != null;
             recoverSpeedText.Text = recoverSpeed == 9600 ? "At 9600 the plugin wakes the screen's updater first (com_star), as in the runbook; the data then goes at full speed."
@@ -252,7 +268,7 @@ namespace User.FXProRpmSync
             MessageBox.Show(text, "FX Pro", MessageBoxButton.OKCancel, MessageBoxImage.Warning) == MessageBoxResult.OK;
 
         /// <summary>Runs `work` with the wheel lent by USB mode, off the UI thread; `failed` gets the error on the UI thread.</summary>
-        private void Run(string reason, Action<string> work, Action<string> failed = null)
+        private void Run(string reason, Action<string> work, Action<string> failed = null, Action then = null)
         {
             if (busy || Usb == null) return;
             busy = true;
@@ -279,6 +295,7 @@ namespace User.FXProRpmSync
                         else ShowStep(Step.Message, "", "Stopped", error + " Leave the wheel as it is; a power cycle and Screen recovery put the screen right.", Theme.Amber);
                     }
                     Refresh();
+                    if (error == null) then?.Invoke();
                 }));
             });
         }
@@ -310,7 +327,8 @@ namespace User.FXProRpmSync
             stepStatus.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
         }
 
-        private Button CloseButton() => Theme.Btn("Close", () => { step = Step.None; stepBox.Visibility = Visibility.Collapsed; afterCheck.Clear(); Refresh(); });
+        private void CloseStep() { step = Step.None; stepBox.Visibility = Visibility.Collapsed; afterCheck.Clear(); Refresh(); }
+        private Button CloseButton() => Theme.Btn("Close", CloseStep);
 
         private void Ping(int baud)
         {
@@ -323,14 +341,36 @@ namespace User.FXProRpmSync
             });
         }
 
-        private void Flash(string mode, int screenAt)
+        private void Flash(string mode, int screenAt, bool confirmed = false)
         {
             var img = ScreenFlasher.Choose(Usb, S, out var refusal);
             if (img == null) { ShowStep(Step.Message, "", "Not sent", refusal, Theme.Amber, CloseButton()); return; }
             byte[] block;
             try { block = mode == "full" ? img.LoadFull() : img.Build(mode); }
             catch (Exception e) { ShowStep(Step.Message, "", "Not sent", e.Message, Theme.Amber, CloseButton()); return; }
-            if (mode == "full") { if (!ConfirmFull(img, screenAt)) return; }
+            // What the screen says it is, where the wheel lets the plugin hear it (patch build 10+). A header only passes the
+            // screen's own check when everything else on the screen is the recorded image: on a screen that reports another
+            // model or firmware it ends in "Update Failed", so it isn't sent. The whole image puts the screen on the
+            // recorded one first.
+            ScreenIdentity screen = null;
+            try { screen = Usb?.AskScreenIdentity(); } catch { }
+            string mismatch = img.Mismatch(screen);
+            if (mode != "full" && mismatch != null)
+            {
+                ScreenFlasher.Record(S, img, mode, "refused", screen);
+                plugin.SaveSettings();
+                if (recovery != null) recovery.IsExpanded = true;
+                ShowStep(Step.Message, "", "Not sent: this screen needs the whole image first",
+                    $"The screen was asked what it is, and it isn't on the image this header belongs to: {mismatch}. " +
+                    "A header sent to it would end in \"Update Failed\" and change nothing. Nothing was sent.\n\n" +
+                    $"What to do: the screen needs Simagic's whole {img.Id} image first (about 11 minutes); then picture memory turns on. " +
+                    "\"Repair the screen for me\" does both in one run and asks once before it starts.",
+                    Theme.Amber, Theme.Btn("Repair the screen for me", () => Repair(false), primary: true), CloseButton());
+                repairChain = false;
+                return;
+            }
+            if (confirmed) { }
+            else if (mode == "full") { if (!ConfirmFull(img, screenAt)) return; }
             else
             {
             string what = mode == "ramfs" ? "turn the screen's picture memory on" : "put Simagic's header back on the screen (picture memory off)";
@@ -345,7 +385,7 @@ namespace User.FXProRpmSync
 
             // From now on the screen's picture memory is unknown: nothing may use it until the check at the end says so,
             // and whatever was in it is gone (the screen restarts after the upload).
-            ScreenFlasher.Record(S, img, mode, "sent");
+            ScreenFlasher.Record(S, img, mode, "sent", screen);
             S.ScreenRamDrive = false;
             Usb?.CancelPowerCycle();
             Usb?.ForgetScreenFiles();
@@ -417,6 +457,103 @@ namespace User.FXProRpmSync
             });
         }
 
+        /// <summary>The whole image fetched by the plugin (ScreenImage.FullUrl), checked as a picked file is; then `then`.</summary>
+        private void GetFullImage(Action then)
+        {
+            var img = ScreenFlasher.Choose(Usb, S, out var refusal);
+            if (img == null) { ShowStep(Step.Message, "", "Not started", refusal, Theme.Amber, CloseButton()); return; }
+            if (busy) return;
+            ShowStep(Step.Message, "", "Getting the screen image", $"Simagic's {img.Id} screen image, 9 MB. It's checked byte for byte before anything is sent to the wheel.", Theme.Line2);
+            progress.Visibility = Visibility.Visible;
+            progress.Value = 0;
+            busy = true;
+            Refresh();
+            Task.Run(() =>
+            {
+                string error = img.DownloadFull(f => Dispatcher.BeginInvoke(new Action(() => progress.Value = f)));
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    busy = false;
+                    progress.Visibility = Visibility.Collapsed;
+                    if (error != null)
+                    {
+                        repairChain = false;
+                        if (recovery != null) recovery.IsExpanded = true;
+                        ShowStep(Step.Message, "", "The screen image wasn't downloaded",
+                            error + " Nothing was sent to the wheel.\n\nTry again, or ask for the file on the Discord and add it with \"Add it from a file...\" (Screen recovery, below).",
+                            Theme.Amber, Theme.Btn("Try again", () => GetFullImage(then), primary: true), CloseButton());
+                    }
+                    else
+                    {
+                        SimHub.Logging.Current.Info("[FXProRpmSync] screen: whole image " + img.Id + " downloaded and checked");
+                        if (then != null) { step = Step.None; then(); }
+                        else ShowStep(Step.Message, "", "Screen image ready", $"It is Simagic's {img.Id} image, byte for byte.", Theme.Green, CloseButton());
+                    }
+                    Refresh();
+                }));
+            });
+        }
+
+        /// <summary>
+        /// The whole route in one run, with one question at the start: get the image if it isn't here, a power cycle when the
+        /// screen may be without its dash (`powerCycleFirst`: after a failed upload it listens at another speed only from
+        /// power on), the screen's speed (asked of the screen on wheel patch build 10+, else the one picked in step 3), the
+        /// whole image, and after its check picture memory (CheckAnswered).
+        /// </summary>
+        private void Repair(bool powerCycleFirst)
+        {
+            var img = ScreenFlasher.Choose(Usb, S, out var refusal);
+            if (img == null) { ShowStep(Step.Message, "", "Not started", refusal, Theme.Amber, CloseButton()); return; }
+            if (busy) { Status("One moment: the last step is still finishing. Press it again in a few seconds."); return; }
+            if (ack.IsChecked != true)
+            {
+                ShowStep(Step.Message, "", "Tick the box first", "The repair writes to the screen: read the risks at the top of this card and tick the box, then press it again.", Theme.Amber, CloseButton());
+                return;
+            }
+            if (!img.HasFullImage) { GetFullImage(() => Repair(powerCycleFirst)); return; }
+            repairSpeed = powerCycleFirst ? recoverSpeed : 512000;
+            if (!Confirm($"This repairs the screen in one run: it writes Simagic's WHOLE {img.Id} screen image (checked byte for byte), then turns picture memory on.\n\n" +
+                         "What happens:\n" +
+                         (powerCycleFirst ? "- You power-cycle the wheel (base off AND USB unplugged for 5 seconds). The plugin carries on when it's back.\n" : "") +
+                         (powerCycleFirst ? $"- The image goes at the speed picked in Screen recovery step 3: {recoverSpeed} now (9600 is right for a screen without its dash; for one whose dash still shows, pick 512000 first).\n" : "- The image goes at the screen's normal speed (its dash still works).\n") +
+                         "- The whole image is written: about 11 minutes. The screen shows only its own red update text.\n" +
+                         "- You say what the screen did, power-cycle the wheel, and the plugin checks the screen.\n" +
+                         "- Picture memory is turned on the same way (about a minute, one more power cycle).\n\n" +
+                         "Until the steps say so: don't unplug the wheel or switch the base off, keep SimHub open, don't change the game in SimHub, no game running.\n\n" +
+                         "If it's interrupted, the screen shows no dash (white) until this is run again: the wheel itself, the base and the screen's own settings aren't touched. " +
+                         "Whatever image the screen has now is replaced for good. Go ahead?")) return;
+            repairChain = true;
+            SimHub.Logging.Current.Info("[FXProRpmSync] screen: repair started" + (powerCycleFirst ? " (power cycle first)" : ""));
+            if (!powerCycleFirst) { RepairWrite(); return; }
+            keptPowerShown = false;
+            afterPower = RepairWrite;
+            Run("Marking the wheel", path =>
+            {
+                using (var c = new FxConnection(path)) c.WriteRam(FxUsb.MarkerWord, BitConverter.GetBytes((uint)PowerToken));
+                Usb.ExpectPowerCycle(PowerToken);
+            }, error => { repairChain = false; afterPower = null; ShowStep(Step.Message, "", "Not started", error, Theme.Amber, CloseButton()); },
+            () =>
+            {
+                ShowStep(Step.PowerCycle, "REPAIR", "Power-cycle the wheel",
+                    "Switch the base OFF and unplug the wheel's USB cable. Wait 5 seconds. Then plug the USB back in and switch the base on.\n" +
+                    "A screen without its dash only takes a new image from power on. The plugin carries on by itself when the wheel is back.",
+                    Theme.Red, Theme.Btn("Skip: it was just power-cycled", () => { afterPower = null; Usb?.CancelPowerCycle(); step = Step.None; RepairWrite(); }));
+                Status("Waiting for the wheel to switch off...");
+                backAt = DateTime.MinValue;
+            });
+        }
+
+        /// <summary>
+        /// The repair's upload, on the two routes that have been run on a wheel: a screen whose dash still works takes the
+        /// whole image at its normal 512000; one without its dash, after the power cycle, at the speed picked in Screen
+        /// recovery step 3 (9600 unless changed, as in the runbook).
+        /// </summary>
+        private void RepairWrite()
+        {
+            Flash("full", repairSpeed, confirmed: true);
+            if (step != Step.Sending) repairChain = false;
+        }
+
         private bool ConfirmFull(ScreenImage img, int screenAt) => Confirm(
             $"This rewrites the screen's WHOLE image with Simagic's {img.Id} image (checked byte for byte).\n\n" +
             $"It takes about {(screenAt == 115200 ? 22 : 11)} minutes. While it runs the screen shows only its own red update text. " +
@@ -462,16 +599,21 @@ namespace User.FXProRpmSync
                     "The screen found the image incomplete, so it shows no dash yet. It still takes the upload (its settings are kept apart from the " +
                     "image), and writing the whole image again puts it right. Power-cycle the wheel (base off and USB unplugged for 5 seconds), then follow " +
                     "Screen recovery below (opened for you): find the speed (usually 9600 now), pick it, and press \"Write the whole image\". " +
-                    "If it fails twice, stop there and send support SimHub's log (SimHub\\Logs\\SimHub.txt).",
-                    Theme.Amber, CloseButton());
+                    "If it fails twice, stop there and send support SimHub's log (SimHub\\Logs\\SimHub.txt).\n\n" +
+                    "Or let the plugin do it: \"Repair the screen for me\" asks for the power cycle, finds the speed and writes the image again.",
+                    Theme.Amber, Theme.Btn("Repair the screen for me", () => Repair(true), primary: true), CloseButton());
+                repairChain = false;
             }
             else
             {
                 recovery.IsExpanded = true;
                 ShowStep(Step.Failed, "", "The screen needs Simagic's header back",
                     "Nothing is broken: the screen's image is intact, only its header doesn't match it, so the screen won't show a dash yet. " +
-                    "Follow Screen recovery just below (opened for you): power-cycle the wheel, find the speed the screen listens at, then put the header back.",
-                    Theme.Amber, CloseButton());
+                    "Follow Screen recovery just below (opened for you): power-cycle the wheel, find the speed the screen listens at, then put the header back.\n\n" +
+                    "A header that fails means this screen isn't on the image the header is made for. \"Repair the screen for me\" fixes that for good: " +
+                    "it writes Simagic's whole 1.3.11 image (about 11 minutes), then turns picture memory on.",
+                    Theme.Amber, Theme.Btn("Repair the screen for me", () => Repair(true), primary: true), CloseButton());
+                repairChain = false;
             }
         }
 
@@ -513,7 +655,11 @@ namespace User.FXProRpmSync
             // back after a power loss: give the screen a few seconds to start, and the plugin to find the wheel's build
             if (backAt == DateTime.MinValue) backAt = DateTime.UtcNow;
             Status("The wheel is back. Getting ready to check the screen...");
-            if (DateTime.UtcNow - backAt > TimeSpan.FromSeconds(5) && u.WheelFound && u.SupportedApp && u.FirmwarePatched) StartCheck();
+            if (DateTime.UtcNow - backAt > TimeSpan.FromSeconds(5) && u.WheelFound && u.SupportedApp && u.FirmwarePatched)
+            {
+                if (afterPower != null) { var next = afterPower; afterPower = null; u.CancelPowerCycle(); step = Step.None; next(); }
+                else StartCheck();
+            }
         }
 
         private void StartCheck()
@@ -527,14 +673,25 @@ namespace User.FXProRpmSync
         private void CheckAnswered(string result)
         {
             string expected = flowMode == "ramfs" ? "on" : "off";
-            if (result == expected && flowMode == "full")
+            if (result == expected && flowMode == "full" && repairChain)
+            {
+                // (asked once, at the start of the repair)
+                SimHub.Logging.Current.Info("[FXProRpmSync] screen: repair: the whole image is on, turning picture memory on");
+                step = Step.None;
+                Flash("ramfs", 512000, confirmed: true);
+                if (step == Step.None || step == Step.Message) repairChain = false;   // (it didn't start: what it showed says why)
+            }
+            else if (result == expected && flowMode == "full")
                 ShowStep(Step.Done, "", "Done: the screen has Simagic's 1.3.11 image",
                     "It is now the image the plugin's header is made for. To turn picture memory on, close this and press \"Turn picture memory on\" above " +
                     "(about a minute, as usual).", Theme.Green, CloseButton());
             else if (result == expected)
+            {
+                repairChain = false;
                 ShowStep(Step.Done, "", flowMode == "ramfs" ? "Done: picture memory is on" : "Done: picture memory is off",
                     flowMode == "ramfs" ? "Your dashes and screensavers are now drawn from pictures kept in the screen. The first time each one shows it loads for a few seconds."
                                         : "The screen has Simagic's header again, byte for byte. Dashes are drawn with rectangles.", Theme.Green, CloseButton());
+            }
             else if (result == "no-reply")
             {
                 recovery.IsExpanded = true;

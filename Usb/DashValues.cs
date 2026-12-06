@@ -245,8 +245,17 @@ namespace User.FXProRpmSync
                 r.InPitLane = d.IsInPitLane != 0;
                 // Delta and prediction from SimHub's persistent tracker (what the SimHub dash uses), only once there's a best.
                 var delta = Prop(pm, "PersistantTrackerPlugin.SessionBestLiveDeltaSeconds") ?? d.DeltaToSessionBest;
-                if (d.BestLapTime.TotalSeconds > 0 && delta.HasValue) r.Set("delta", delta.Value);
                 var predicted = Prop(pm, "PersistantTrackerPlugin.EstimatedLapTime_SessionBestBased");
+                double best = d.BestLapTime.TotalSeconds;
+                // LMU has a delta of its own (the one its HUD shows): that one, and the prediction from it. SimHub's
+                // tracker takes whatever lap was the session's first as its reference, a lap begun in the pits included:
+                // seen 2026-12-05 in practice, best 1:46.084, the tracker -47.71 s and a predicted 0:58.374 while the game
+                // showed +0.27.
+                var own = Prop(pm, "DataCorePlugin.GameRawData.CurrentPlayerTelemetry.mDeltaBest");
+                if (own.HasValue && best > 0) { delta = own; predicted = best + own.Value; }
+                // (any game: a delta of more than half the best lap isn't one; shown as none rather than wrong)
+                if (delta.HasValue && best > 0 && Math.Abs(delta.Value) > best / 2) { delta = null; predicted = null; }
+                if (best > 0 && delta.HasValue) r.Set("delta", delta.Value);
                 if (predicted > 0 && !r.InPitLane) r.Set("predictedLap", predicted.Value);
             });
             Try(() =>
@@ -258,7 +267,8 @@ namespace User.FXProRpmSync
                 r.Set("fuelThisLap", Prop(pm, "DataCorePlugin.Computed.Fuel_CurrentLapConsumption"));
                 r.Set("fuelRemainingLaps", Positive(Prop(pm, "DataCorePlugin.Computed.Fuel_RemainingLaps")));
                 var ve = Prop(pm, RawData + "PlayerNativeTelemetry.mVirtualEnergy");
-                if (ve.HasValue) r.Set("virtualEnergy", ve.Value * 100);
+                // (a car without virtual energy, LMP2 and LMP3, reads exactly 0: no value, so a dash shows its "none" and not an empty tank)
+                if (ve.HasValue && ve.Value > 0) r.Set("virtualEnergy", ve.Value * 100);
                 r.Set("brakeBias", d.BrakeBias);
                 r.Set("waterTemp", d.WaterTemperature);
                 r.Set("oilTemp", d.OilTemperature);

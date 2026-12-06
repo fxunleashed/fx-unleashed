@@ -13,6 +13,8 @@ namespace User.FXProRpmSync
         public string ImageId;
         public string Mode;      // "ramfs" (RAM drive on), "stock" or "full" (the whole stock image, support only)
         public string Result;    // "sent" (no answer yet), "ok" (Update Successed), "failed"
+        /// <summary>What the screen said it was before the upload (wheel patch build 10+; null: couldn't be asked).</summary>
+        public string Screen;
     }
 
     /// <summary>
@@ -317,10 +319,15 @@ namespace User.FXProRpmSync
 
         private static void Log(string text) { try { SimHub.Logging.Current.Info("[FXProRpmSync] screen: " + text); } catch { } }
 
-        public static void Record(UsbSettings s, ScreenImage img, string mode, string result)
+        public static void Record(UsbSettings s, ScreenImage img, string mode, string result, ScreenIdentity screen = null)
         {
-            if (s.ScreenFlashes == null) s.ScreenFlashes = new List<ScreenFlashRecord>();
-            s.ScreenFlashes.Add(new ScreenFlashRecord { When = DateTime.Now, ImageId = img.Id, Mode = mode, Result = result });
+            // (a refusal sent nothing: it goes to the log only, as the last record says what state the screen is in)
+            if (result != "refused")
+            {
+                if (s.ScreenFlashes == null) s.ScreenFlashes = new List<ScreenFlashRecord>();
+                s.ScreenFlashes.Add(new ScreenFlashRecord { When = DateTime.Now, ImageId = img.Id, Mode = mode, Result = result, Screen = screen?.ToString() });
+            }
+            Log($"{mode} upload of {img.Id}: {result}; the screen says: {(screen == null ? "(not asked: needs wheel patch build 10 and USB mode showing something)" : screen.ToString())}");
         }
     }
 }

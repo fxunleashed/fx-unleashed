@@ -17,17 +17,26 @@ internal static class FxDash
   fxdash bindings                            data keys a dash can bind to
   fxdash fonts [--sample TEXT]               screen fonts: id, height, characters, width of TEXT
   fxdash suggest-font W H TEXT [--height PX] best font for a W x H box showing TEXT
+  fxdash gate DASH.json [--out DIR] [--quick] [--ram | --no-ram] [--no-hold]
+                                             EVERY check in one go, the long ones side by side: check, fit-bands, the demo
+                                             lap, the wheel's demo with the RAM drive, the overlay sweeps; one short report
+                                             (verdicts, problems, who makes whom draw again, the slowest frames) and a
+                                             contact sheet of every page and overlay (exit 1 if anything fails)
+  fxdash sheet DASH.json OUT.png [--no-ram]  one picture of everything the dash can show: preview, pages, every overlay
   fxdash check DASH.json [--pad L,T]         layout problems and draw cost (exit 1 if errors)
-  fxdash render DASH.json OUT.png [--mode preview|demo] [--seconds N] [--pad L,T] [--page N]
+  fxdash render DASH.json OUT.png [--mode preview|demo] [--seconds N] [--pad L,T] [--page N] [--overlay K] [--tiles]
                                              picture of the dash as the wheel shows it
   fxdash frames DASH.json DIR [--seconds 20] [--start S] [--fps 10] [--pad L,T] [--tiles]
                                              the wheel's demo (overlays in turn, pages flipping) as numbered PNGs, for a video
-  fxdash verify DASH.json [--seconds N] [--pad L,T] [--overlays] [--tiles] [--demo]
+  fxdash verify DASH.json [--seconds N] [--pad L,T] [--overlays] [--tiles] [--demo] [--no-hold] [--rate BYTES]
                                              the demo lap on a simulated wheel: USB traffic, flashes, drawing
                                              errors, top senders (exit 1 if not ok; default pad 10,20, 120 s)
   fxdash tune DASH.json [OUT.json]           automatic fixes for an import: samples from a demo lap, fonts, labels,
                                              gear font, value boxes overlapping text
   fxdash fit-bands DASH.json [OUT.json]      values whose text crosses a border line: nudged or a smaller font
+  fxdash untangle DASH.json [OUT.json] [--tiles]
+                                             elements that make each other draw again (verify's Forced): text boxes cut
+                                             down to their text; kept only when the measured traffic falls
   fxdash builtin [ID] [OUT.json]             list built-in dashes, or write one out as a starting point
   fxdash simhub                              installed SimHub dashes
   fxdash simhub-screens NAME|PATH            screens of a SimHub dash
@@ -51,6 +60,7 @@ internal static class FxDash
         try
         {
             var opts = Options(args, out var pos);
+            FrameHold.NoClock(); // (simulated time: held frames aren't spaced by the PC's clock)
             DashLibrary.Root = opts.TryGetValue("simhub", out var sh) ? sh
                 : Environment.GetEnvironmentVariable("SIMHUB_INSTALL_PATH") ?? @"C:\Program Files (x86)\SimHub";
             string cmd = pos.Count > 0 ? pos[0] : "help";
@@ -76,7 +86,9 @@ internal static class FxDash
                     var mode = opts.TryGetValue("mode", out var m) ? m : "preview";
                     double seconds = opts.TryGetValue("seconds", out var sec) ? double.Parse(sec) : 20;
                     int page = opts.TryGetValue("page", out var pg) ? int.Parse(pg) : 0;
-                    File.WriteAllBytes(pos[2], DashTools.Render(Load(pos[1]), mode, seconds, pad.L, pad.T, null, opts.ContainsKey("tiles"), page));
+                    // --overlay K: with that overlay brought up (its number from `fxdash sheet` or /api/overlays), as the wheel draws it
+                    int overlay = opts.TryGetValue("overlay", out var ov) ? int.Parse(ov) : -1;
+                    File.WriteAllBytes(pos[2], DashTools.Render(Load(pos[1]), mode, seconds, pad.L, pad.T, null, opts.ContainsKey("tiles"), page, overlay));
                     return Out(new { written = Path.GetFullPath(pos[2]), mode, page });
                 }
                 case "frames":
@@ -112,8 +124,37 @@ internal static class FxDash
                     Need(pos, 2);
                     double vsec = opts.TryGetValue("seconds", out var vs) ? double.Parse(vs, System.Globalization.CultureInfo.InvariantCulture) : 120;
                     var vpad = opts.ContainsKey("pad") ? pad : (10, 20);
+                    // --no-hold: as before updates were sent as whole frames (every command shown as it comes)
+                    if (opts.ContainsKey("no-hold")) FrameHold.Enabled = false;
+                    // --no-atoms / --no-raw / --no-once: without what spares an update its held frame or its JPEG (to compare)
+                    if (opts.ContainsKey("no-atoms")) FrameHold.Atoms = false;
+                    if (opts.ContainsKey("no-raw")) ScreenTiles.RawBands = false;
+                    // --atoms: as on wheel patch build 11 (updates that draw over themselves go as atoms, FrameHold.Atoms);
+                    // --raw: values over artwork get its piece as raw pixels (ScreenTiles.RawBands)
+                    if (opts.ContainsKey("no-cells")) DashRenderer.CellText = false;
+                    if (opts.ContainsKey("atoms")) { ScreenModel.AtomGate = true; FrameHold.Atoms = true; }   // (off by default on the wheel: see FrameHold.Atoms)
+                    // --copy-ms N: the model's time for the frame's copy at a refresh (for fitting it to the wheel)
+                    if (opts.TryGetValue("copy-ms", out var cms)) ScreenModel.CopySeconds = double.Parse(cms, System.Globalization.CultureInfo.InvariantCulture) / 1000;
+                    if (opts.ContainsKey("raw")) ScreenTiles.RawBands = true;
+                    if (opts.ContainsKey("no-once")) FrameHold.WriteOnce = false;
+                    // --budget BYTES: the frame budget (0 = off: every change drawn at once, as before it existed)
+                    if (opts.TryGetValue("budget", out var bud)) DashRenderer.FrameBudgetBytes = int.Parse(bud);
+                    // --rate BYTES: screen text a second (25000 plain; 44000 / 68000 with wheel patch build 10)
+                    if (opts.TryGetValue("rate", out var rate))
+                    {
+                        ScreenModel.BytesPerSecond = double.Parse(rate, System.Globalization.CultureInfo.InvariantCulture);
+                        FrameHold.SetRate(ScreenModel.BytesPerSecond);
+                        ScreenModel.Compact = ScreenModel.BytesPerSecond >= 40000;
+                        ScreenModel.WireBytesPerSecond = ScreenModel.BytesPerSecond >= 60000 ? 92160 : 51200;
+                        // (as the plugin does on that link: the frame budget grows with it)
+                        if (!opts.ContainsKey("budget")) DashRenderer.FrameBudgetBytes = (int)(DashRenderer.PlainFrameBudgetBytes * ScreenModel.BytesPerSecond / 25000);
+                    }
+                    // --fps N: every dash at this rate (10/15/30/60), whatever its own FrameRate says
+                    if (opts.TryGetValue("fps", out var vfps)) DashDefinition.RateOverride = int.Parse(vfps);
+                    if (Environment.GetEnvironmentVariable("FXDASH_WHY") != null) FrameHold.Why = new Dictionary<string, int>();
                     var vr = DashVerify.Run(Load(pos[1]), vpad.Item1, vpad.Item2, vsec, tiles: opts.ContainsKey("tiles"), overlays: opts.ContainsKey("overlays"), demoShowcase: opts.ContainsKey("demo"));
                     Out(vr);
+                    if (FrameHold.Why != null) foreach (var w in FrameHold.Why.OrderByDescending(k => k.Value)) Console.Error.WriteLine(w.Value + "	" + w.Key);
                     return vr.Ok ? 0 : 1;
                 }
                 case "tune":
@@ -125,6 +166,30 @@ internal static class FxDash
                     string outPath = pos.Count > 2 ? pos[2] : pos[1];
                     File.WriteAllText(outPath, DashTools.Serialize(dash));
                     return Out(new { changes, written = Path.GetFullPath(outPath) });
+                }
+                case "gate":
+                {
+                    // everything a dash must pass, in one go (Gate.cs)
+                    Need(pos, 2);
+                    var gpad = opts.ContainsKey("pad") ? pad : (10, 20);
+                    return Gate.Run(pos[1], opts.TryGetValue("out", out var gout) ? gout : null, opts.ContainsKey("ram"), opts.ContainsKey("no-ram"), opts.ContainsKey("quick"), gpad.Item1, gpad.Item2,
+                        (opts.ContainsKey("no-hold") ? "--no-hold " : "") + (opts.TryGetValue("budget", out var gb) ? "--budget " + gb : ""));
+                }
+                case "sheet":
+                {
+                    Need(pos, 3);
+                    var spad = opts.ContainsKey("pad") ? pad : (10, 20);
+                    return Out(new { written = Gate.Sheet(Load(pos[1]), pos[2], spad.Item1, spad.Item2, !opts.ContainsKey("no-ram")) });
+                }
+                case "untangle":
+                {
+                    // elements that make each other draw again: their text boxes cut to their text, kept when traffic falls
+                    Need(pos, 2);
+                    var dash = Load(pos[1]);
+                    var changes = DashTune.Untangle(dash, opts.ContainsKey("tiles"));
+                    string outPath = pos.Count > 2 ? pos[2] : pos[1];
+                    if (changes.Count > 0) File.WriteAllText(outPath, DashTools.Serialize(dash));
+                    return Out(new { changes, written = changes.Count > 0 ? Path.GetFullPath(outPath) : null });
                 }
                 case "fit-bands":
                 {
@@ -228,7 +293,7 @@ internal static class FxDash
             if (args[i].StartsWith("--"))
             {
                 var key = args[i].Substring(2);
-                bool flag = key == "no-images" || key == "tiles" || key == "maintained" || key == "overlays" || key == "demo";
+                bool flag = key == "no-images" || key == "tiles" || key == "maintained" || key == "overlays" || key == "demo" || key == "no-hold" || key == "ram" || key == "no-ram" || key == "quick";
                 // (an option is never another option's value)
                 opts[key] = flag || i + 1 >= args.Length || args[i + 1].StartsWith("--") ? "" : args[++i];
             }

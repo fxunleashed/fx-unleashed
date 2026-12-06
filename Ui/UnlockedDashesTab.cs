@@ -209,6 +209,21 @@ namespace User.FXProRpmSync
             data.Children.Add(new Expander { Header = "The wheel's own dashes: use another SimHub value", Content = new WheelValuesPanel(plugin), Margin = new Thickness(0, 8, 0, 0) });
             Children.Add(Theme.CardBox(data));
 
+            // ----- How often a dash is updated -----
+            var rate = new StackPanel();
+            rate.Children.Add(Theme.Eyebrow("Updates a second"));
+            rate.Children.Add(Theme.Note("A dash made for it is updated up to 60 times a second. Limit it here for every dash, or for one dash in its panel above. " +
+                                         "A dash too busy for its rate is shown at a steady lower one by itself."));
+            var limit = new ComboBox { Width = 380 };
+            foreach (var (label, value) in RateChoices("No limit (each dash at its own rate)"))
+                limit.Items.Add(new ComboBoxItem { Content = label, Tag = value });
+            limit.SelectedItem = limit.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (int)i.Tag == S.FrameRateLimit) ?? limit.Items[0];
+            limit.SelectionChanged += (s, e) => { if (limit.SelectedItem is ComboBoxItem i) { S.FrameRateLimit = (int)i.Tag; plugin.SaveSettings(); } };
+            rate.Children.Add(Theme.Field("Every dash", limit, 150));
+            dataRateNote = Theme.Note("", new Thickness(0, 8, 0, 0));
+            rate.Children.Add(dataRateNote);
+            Children.Add(Theme.CardBox(rate));
+
             // ----- Position -----
             var pos = new StackPanel();
             pos.Children.Add(Theme.Eyebrow("Position on the screen"));
@@ -219,6 +234,8 @@ namespace User.FXProRpmSync
 
             dashTimer.Tick += (s, e) => { if (!DashRef.IsWheel(focus)) { preview.Show(DashCache.Find(DashRef.Id(focus)), S.PadLeft, S.PadTop); preview.Tick(); } };
             slowTimer.Tick += (s, e) => Refresh(false);
+            slowTimer.Tick += (s, e) => ShowDataRate();
+            ShowDataRate();
             saveTimer.Tick += (s, e) => { saveTimer.Stop(); plugin.SaveSettings(); };
             Loaded += (s, e) =>
             {
@@ -362,6 +379,8 @@ namespace User.FXProRpmSync
             badge.Children.Add(Badge((i + 1).ToString(), Theme.B("#3A3F4A")));
             if (now) badge.Children.Add(Badge("NOW", Theme.Red));
             pic.Children.Add(badge);
+            var fps = FpsPill(r);
+            if (fps != null) pic.Children.Add(fps);
             body.Children.Add(pic);
             var name = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
             var actions = new StackPanel { Orientation = Orientation.Horizontal };
@@ -508,6 +527,8 @@ namespace User.FXProRpmSync
             frame.Children.Add(new Border { Height = height, Background = Brushes.Black, CornerRadius = new CornerRadius(6), Child = Picture(r, S.RamFor(DashRef.Id(r))), ClipToBounds = true });
             var badges = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(6) };
             frame.Children.Add(badges);
+            var fps = FpsPill(r);
+            if (fps != null) frame.Children.Add(fps);
             body.Children.Add(frame);
             body.Children.Add(new TextBlock { Text = name, FontFamily = Theme.Display, FontSize = 13, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis });
             body.Children.Add(new TextBlock { Text = sub ?? " ", Foreground = Theme.Text3, FontSize = 11, TextTrimming = TextTrimming.CharacterEllipsis });
@@ -516,6 +537,31 @@ namespace User.FXProRpmSync
             tile.Padding = new Thickness(8);
             tiles[r] = (tile, badges);
             return tile;
+        }
+
+        /// <summary>
+        /// "60 FPS" on the picture of a dash that runs at 60 updates a second (DashDefinition.FrameRate): white on black
+        /// with a red rim and a lit dot, top right. Null for any other dash.
+        /// </summary>
+        private static FrameworkElement FpsPill(string r)
+        {
+            if (DashRef.IsWheel(r)) return null;
+            DashDefinition d = null;
+            try { d = DashCache.Find(DashRef.Id(r)); } catch { }
+            if (d == null || d.Rate < 60) return null;
+            var row = new StackPanel { Orientation = Orientation.Horizontal };
+            row.Children.Add(new System.Windows.Shapes.Ellipse { Width = 6, Height = 6, Fill = Theme.Red, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 5, 0) });
+            row.Children.Add(new TextBlock { Text = "60", FontFamily = Theme.Display, FontSize = 11, FontWeight = FontWeights.Bold, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center });
+            row.Children.Add(new TextBlock { Text = " FPS", FontFamily = Theme.Display, FontSize = 9, FontWeight = FontWeights.SemiBold, Foreground = Theme.B("#C9CDD4"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 1, 0, 0) });
+            return new Border
+            {
+                Background = Theme.B("#E6000000"), BorderBrush = Theme.Red, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(7, 1, 8, 2), Margin = new Thickness(6), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
+                Child = row, Opacity = UsbController.SlowData ? 0.5 : 1,
+                ToolTip = UsbController.SlowData ? "Made for 60 updates a second. SimHub is sending data 10 times a second (the free version), so it is updated 10 times a second: 60 needs a licensed SimHub."
+                                                 : "This dash runs at up to 60 updates a second (with SimHub's data at 60 a second: a licensed SimHub; 10 a second without)",
+                Effect = new System.Windows.Media.Effects.DropShadowEffect { Color = Color.FromRgb(255, 31, 45), BlurRadius = 8, ShadowDepth = 0, Opacity = 0.55 },
+            };
         }
 
         private static Border Badge(string text, Brush bg) => new Border
@@ -609,9 +655,48 @@ namespace User.FXProRpmSync
         }
 
         /// <summary>The focused dash's switch for the screen's RAM, and what it costs drawn without it.</summary>
+        private TextBlock dataRateNote;
+
+        private static IEnumerable<(string Label, int Value)> RateChoices(string none) =>
+            new[] { (none, 0), ("At most 60 a second", 60), ("At most 30 a second", 30), ("At most 15 a second", 15), ("10 a second", 10) };
+
+        /// <summary>What SimHub's data rate means for the dashes: the free SimHub sends 10 updates a second.</summary>
+        private void ShowDataRate()
+        {
+            if (dataRateNote == null) return;
+            double hz = UsbController.DataHz;
+            dataRateNote.Text = hz <= 0
+                ? "SimHub sends its data 60 times a second with a licence and 10 times a second without. A dash can't show more than it gets: without a licence every dash is updated 10 times a second, whatever it was made for."
+                : UsbController.SlowData
+                    ? $"SimHub is sending data {hz:0} times a second (the free version): dashes are updated 10 times a second. 60 a second needs a licensed SimHub."
+                    : $"SimHub is sending data {hz:0} times a second.";
+            dataRateNote.Foreground = UsbController.SlowData ? Theme.B("#FFB454") : Theme.Text3;
+        }
+
         private void ShowFocusRam(DashDefinition d)
         {
             focusRam.Children.Clear();
+            if (d != null)
+            {
+                // this dash's own limit
+                var own = new ComboBox { Width = 300 };
+                foreach (var (label, value) in RateChoices("As set for every dash"))
+                    own.Items.Add(new ComboBoxItem { Content = label, Tag = value });
+                int now = S.DashFrameRates != null && S.DashFrameRates.TryGetValue(d.Id, out int cur) ? cur : 0;
+                own.SelectedItem = own.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (int)i.Tag == now) ?? own.Items[0];
+                own.SelectionChanged += (s, e) =>
+                {
+                    if (!(own.SelectedItem is ComboBoxItem i)) return;
+                    if (S.DashFrameRates == null) S.DashFrameRates = new Dictionary<string, int>();
+                    if ((int)i.Tag == 0) S.DashFrameRates.Remove(d.Id); else S.DashFrameRates[d.Id] = (int)i.Tag;
+                    plugin.SaveSettings();
+                };
+                var row = Theme.Field("Updates a second", own, 150);
+                row.Margin = new Thickness(0, 0, 0, 10);
+                row.ToolTip = d.Rate >= 60 ? "This dash was made for 60 updates a second. It needs SimHub's 60 Hz data (a licensed SimHub); with the free version it is updated 10 times a second."
+                                            : "How often this dash is updated at most.";
+                focusRam.Children.Add(row);
+            }
             if (d == null || !S.ScreenRamDrive) return;
             focusRam.Children.Add(Theme.Switch("Copy this dash to the screen's RAM", S.DashUsesRam(d.Id), v => SetRam(d.Id, v),
                 "On: its pictures go up to the screen once, then it draws fast and smooth, and switching to it is instant. " +

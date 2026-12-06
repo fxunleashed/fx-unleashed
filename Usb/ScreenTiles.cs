@@ -133,6 +133,91 @@ namespace User.FXProRpmSync
         /// <summary>Every tile built in this process, by name: what previews and the screen mirror draw for `ramv`.</summary>
         public static readonly ConcurrentDictionary<string, byte[]> Registry = new ConcurrentDictionary<string, byte[]>();
 
+        private static readonly ConcurrentDictionary<string, System.Drawing.Size> sizes = new ConcurrentDictionary<string, System.Drawing.Size>();
+
+        /// <summary>A RAM-drive picture's size by its file name (empty: not one of ours).</summary>
+        public static System.Drawing.Size SizeOf(string name)
+        {
+            if (sizes.TryGetValue(name, out var s)) return s;
+            if (!Registry.TryGetValue(name, out var jpeg)) return System.Drawing.Size.Empty;
+            if (IsRaw(jpeg)) return sizes[name] = new System.Drawing.Size(jpeg[20] | jpeg[21] << 8, jpeg[22] | jpeg[23] << 8);
+            try { using (var ms = new System.IO.MemoryStream(jpeg)) using (var img = System.Drawing.Image.FromStream(ms, false, false)) s = img.Size; }
+            catch (ArgumentException) { s = System.Drawing.Size.Empty; }
+            return sizes[name] = s;
+        }
+
+        /// <summary>
+        /// A tile as raw pixels in the screen's own picture container (FXProDashes docs/screen-images.md, `hmipicxi`): the
+        /// 8-byte magic, a 24-byte picture record with type 0, then W x H RGB565 pixels, row by row. The screen's picture
+        /// routine (FUN_0002EA48) copies a type-0 picture whose size is exactly W * H * 2 straight into a bitmap and draws
+        /// it: no JPEG decode, which is most of what a small picture costs it (~7.5 ms each, measured). 2 bytes a pixel on
+        /// the RAM drive, so for small pictures only.
+        /// </summary>
+        /// <summary>
+        /// Values over artwork get their piece of it as raw pixels where that fits (the default): putting it back before
+        /// a new number is then ~1 ms for the screen instead of a JPEG's ~8. The smallest first, each at most
+        /// <see cref="RawTileMax"/> bytes, a dash at most <see cref="RawDashBudget"/> more than its JPEGs took.
+        /// </summary>
+        public static bool RawBands = false;
+        public static int RawTileMax = 16000, RawDashBudget = 90000;
+
+        public static bool IsRaw(byte[] d) =>
+            d != null && d.Length > 32 && d[0] == 'h' && d[1] == 'm' && d[2] == 'i' && d[3] == 'p' && d[4] == 'i' && d[5] == 'c' && d[6] == 'x' && d[7] == 'i';
+
+        /// <summary>A raw picture's file name (RawPicture names them r...).</summary>
+        public static bool IsRawName(string name) => name != null && name.Length > 0 && name[0] == 'r';
+
+        /// <summary>A RAM-drive file as a picture: a JPEG, or raw pixels in the screen's container.</summary>
+        public static Bitmap Decode(byte[] data)
+        {
+            if (!IsRaw(data)) { using (var ms = new System.IO.MemoryStream(data)) return new Bitmap(Image.FromStream(ms)); }
+            int w = data[20] | data[21] << 8, h = data[22] | data[23] << 8;
+            var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            var px = new int[w * h];
+            for (int i = 0, o = 32; i < px.Length && o + 1 < data.Length; i++, o += 2)
+            {
+                int p = data[o] | data[o + 1] << 8;
+                int r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
+                px[i] = unchecked((int)0xFF000000) | ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
+            }
+            var bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            System.Runtime.InteropServices.Marshal.Copy(px, 0, bd.Scan0, px.Length);
+            bmp.UnlockBits(bd);
+            return bmp;
+        }
+
+        public static ScreenTile RawPicture(ScreenTile t)
+        {
+            if (t?.Jpeg == null) return null;
+            int w = t.R.Width, h = t.R.Height;
+            var data = new byte[32 + w * h * 2];
+            System.Text.Encoding.ASCII.GetBytes("hmipicxi").CopyTo(data, 0);
+            data[8] = 10; data[9] = 100;                               // qumo, quality (as built-in pictures have them)
+            // alphaen 0, type 0 (raw), id, encodeen, dataaddr: the screen fills in id, encodeen, dataaddr and the size
+            data[20] = (byte)w; data[21] = (byte)(w >> 8); data[22] = (byte)h; data[23] = (byte)(h >> 8);
+            BitConverter.GetBytes(w * h * 2).CopyTo(data, 24);
+            try
+            {
+                using (var ms = new System.IO.MemoryStream(t.Jpeg))
+                using (var img = new System.Drawing.Bitmap(ms))
+                {
+                    if (img.Width < w || img.Height < h) return null;
+                    for (int y = 0, o = 32; y < h; y++)
+                        for (int x = 0; x < w; x++, o += 2)
+                        {
+                            var c = img.GetPixel(x, y);
+                            int p = ((c.R >> 3) << 11) | ((c.G >> 2) << 5) | (c.B >> 3);
+                            data[o] = (byte)p; data[o + 1] = (byte)(p >> 8);
+                        }
+                }
+            }
+            catch (ArgumentException) { return null; }
+            var raw = new ScreenTile { R = t.R, Jpeg = data };
+            raw.Name = "r" + NameFor(data).Substring(1);
+            Registry[raw.Name] = data;
+            return raw;
+        }
+
         /// <summary>The `ramv` command that draws a tile at its place shifted by the dash's padding.</summary>
         public static string Ramv(ScreenTile t, int dx, int dy) =>
             string.Format(System.Globalization.CultureInfo.InvariantCulture, "sets \"ramv: {0}, {1}, ram/{2}\"", t.R.X + dx, t.R.Y + dy, t.Name);

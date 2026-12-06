@@ -157,7 +157,7 @@ static class PagesTests
         finally { DashLibrary.Root = keep; try { Directory.Delete(dir, true); } catch { } }
     }
 
-    static bool Same(PreviewScreen a, PreviewScreen b)
+    internal static bool Same(PreviewScreen a, PreviewScreen b)
     {
         using (var ma = new MemoryStream(a.Png())) using (var mb = new MemoryStream(b.Png())) return ma.ToArray().SequenceEqual(mb.ToArray());
     }
@@ -277,6 +277,20 @@ static class PagesTests
         var sweep = DashVerify.Run(m, 10, 20, 60, tiles: true, overlays: true);
         Check("mustang: every overlay shown and gone on every page, with the RAM drive: ok", sweep.Ok && sweep.Overlays.Count > 50 && sweep.Overlays.All(o => o.FlashingUpdates == 0 && Math.Max(o.ShowBytes, o.HideBytes) <= VerifyResult.BudgetBytesPerSecond),
               $"{sweep.Overlays.Count} overlays, worst {sweep.Overlays.Max(o => Math.Max(o.ShowBytes, o.HideBytes))} B; {string.Join("; ", sweep.Problems.Take(3))}");
+        // PagedBindings: only the pages shown are read; off (the default), saved dashes don't carry the field
+        {
+            var pd = new DashDefinition { Pages = new List<string> { "A", "B" }, PageSets = new List<DashPageSet> { new DashPageSet { Name = "S", Pages = new List<string> { "X", "Y" } } } };
+            pd.Elements.Add(new DashElement { Type = "value", Bind = "ncalc:[Every]" });
+            pd.Elements.Add(new DashElement { Type = "value", Bind = "ncalc:[A]", Visible = new List<string> { "page:0", "ncalc:[CondA]" } });
+            pd.Elements.Add(new DashElement { Type = "value", Bind = "ncalc:[B]", Visible = new List<string> { "page:1" } });
+            pd.Elements.Add(new DashElement { Type = "value", Bind = "ncalc:[Y]", ColorBind = "ncalc:[YC]", Visible = new List<string> { "page2:1" } });
+            var on = pd.BindingsOn(set => set == 0 ? 0 : 1).ToList();
+            Check("paged bindings: the pages shown and what's on every page", on.Contains("ncalc:[Every]") && on.Contains("ncalc:[A]") && on.Contains("ncalc:[CondA]") && on.Contains("ncalc:[Y]") && on.Contains("ncalc:[YC]") && !on.Contains("ncalc:[B]"), string.Join(", ", on));
+            Check("paged bindings: every binding when all are asked for", pd.Bindings.Contains("ncalc:[B]"));
+            Check("paged bindings: not written to a dash that doesn't use it", !Newtonsoft.Json.JsonConvert.SerializeObject(pd).Contains("PagedBindings"));
+            pd.PagedBindings = true;
+            Check("paged bindings: kept through a copy", pd.Clone().PagedBindings);
+        }
         // every SimHub formula parses with SimHub's own NCalc (the demo shows a value whose formula fails as empty, so a
         // formula the importer wrote wrong would only show up live: a time format's backslashes did)
         foreach (var dash in new[] { m }.Concat(BundledDashes.All()))

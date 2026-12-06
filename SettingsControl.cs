@@ -31,7 +31,8 @@ namespace User.FXProRpmSync
         private readonly Dictionary<string, FrameworkElement> built = new Dictionary<string, FrameworkElement>();
         private readonly TextBlock wheelPill, carPill;
         private readonly RamPill ramPill = new RamPill();
-        private readonly Border feedProblem, updateBanner;
+        private readonly Border feedProblem, updateBanner, firmwareBanner;
+        private TextBlock firmwareText;
         private readonly TextBlock updateText;
         private readonly TextBlock feedProblemTitle, feedProblemAction, feedProblemDetail;
         private readonly Ellipse wheelDot, carDot;
@@ -91,6 +92,7 @@ namespace User.FXProRpmSync
             page.Children.Add(header);
             page.Children.Add(feedProblem = FeedProblemBanner(out feedProblemTitle, out feedProblemAction, out feedProblemDetail));
             page.Children.Add(updateBanner = UpdateBanner(out updateText));
+            page.Children.Add(firmwareBanner = FirmwareBanner());
 
             // ----- Mode -----
             modes = new Grid { Margin = new Thickness(0, 0, 0, 22) };
@@ -380,8 +382,30 @@ namespace User.FXProRpmSync
             };
         }
 
+        /// <summary>A newer custom firmware build than the wheel's: one line and a button to its download page.</summary>
+        private Border FirmwareBanner()
+        {
+            var row = new DockPanel();
+            var open = Theme.Btn("Get the update", () => { try { System.Diagnostics.Process.Start(FirmwareUpdates.PageUrl); } catch { } }, primary: true);
+            open.Margin = new Thickness(12, 0, 0, 0);
+            DockPanel.SetDock(open, Dock.Right);
+            row.Children.Add(open);
+            firmwareText = new TextBlock { VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Foreground = Theme.Text };
+            row.Children.Add(firmwareText);
+            return new Border
+            {
+                Child = row, CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(1), BorderBrush = Theme.Blue,
+                Background = new SolidColorBrush(Color.FromArgb(0x22, 0x3B, 0x82, 0xF6)), Padding = new Thickness(16, 10, 12, 10),
+                Margin = new Thickness(0, 0, 0, 18), Visibility = Visibility.Collapsed,
+            };
+        }
+
         private void RefreshUpdateBanner()
         {
+            // (the FX Pro in Unleashed mode, its build known: builds 7 and later say which they are)
+            string fw = Mode == WheelMode.Unlocked && shownModel == WheelModel.FxPro ? FirmwareUpdates.Notice(plugin.Usb?.FirmwareBuild) : null;
+            firmwareBanner.Visibility = fw != null ? Visibility.Visible : Visibility.Collapsed;
+            if (fw != null) firmwareText.Text = fw + " It is flashed with SimPro, as the one you have was; the page has the file, what's new and the steps.";
             var u = plugin.Updates;
             string msg = null;
             if (u?.AutoRolledBackFrom != null) msg = $"v{u.AutoRolledBackFrom} failed to start three times, so the previous version was put back. Restart SimHub to use it.";

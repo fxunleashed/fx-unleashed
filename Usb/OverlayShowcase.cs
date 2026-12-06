@@ -54,6 +54,19 @@ namespace User.FXProRpmSync
                 if (own.Count > 0 && !Groups.Any(g => g.SequenceEqual(own))) Groups.Add(own);
             }
             allConditions = d.Elements.Where(e => e.Visible != null).SelectMany(e => e.Visible).Where(c => !IsAlways(c)).Distinct().ToList();
+            // Part of the dash's normal view (the designer shows it: PreviewVisible isn't false), on a condition of its own
+            // (a cell the car has, the gear while not in the pit view): the demo doesn't take it as an overlay, and doesn't
+            // hold it off while another has its turn. (A dash made of such parts went black for three seconds in every
+            // five on the wheel: the TrackThirtyTwo rebuild, 2026-12-05.)
+            foreach (var e in d.Elements)
+            {
+                if (e.PreviewVisible == false) continue;
+                var own = Own(e);
+                if (own.Count == 0) continue;
+                var g = Groups.FirstOrDefault(x => x.SequenceEqual(own));
+                if (g != null) standing.Add(g);
+                foreach (var c in own) standingConditions.Add(c);
+            }
         }
 
         /// <summary>
@@ -170,10 +183,12 @@ namespace User.FXProRpmSync
                 var p = Parent(g);
                 return p != null && g.Where(c => !p.Contains(c)).All(c => c.IndexOf("blink(", StringComparison.OrdinalIgnoreCase) >= 0 || Regex.IsMatch(c, @"^ncalc:\s*!\s*changed\(", RegexOptions.IgnoreCase));
             }
-            return Groups.Where(g => !OnlyTiming(g)).ToList();
+            return Groups.Where(g => !OnlyTiming(g) && !standing.Contains(g)).ToList();
         }
 
         private List<List<string>> turns;
+        private readonly HashSet<List<string>> standing = new HashSet<List<string>>();
+        private readonly HashSet<string> standingConditions = new HashSet<string>();
 
         /// <summary>The demo at `t` seconds: sets the values of the overlay whose turn it is (none in the gaps).</summary>
         public void Apply(DashValues v, double t)
@@ -195,7 +210,7 @@ namespace User.FXProRpmSync
             foreach (var other in Groups)
                 foreach (var c in other)
                 {
-                    if (force.ContainsKey(c) || IsTurn(c)) continue;
+                    if (force.ContainsKey(c) || IsTurn(c) || standingConditions.Contains(c)) continue;
                     v.Set(c, false);
                     if (c.StartsWith("ncalc:") && !force.ContainsKey("ncalc:!(" + c.Substring(6) + ")")) v.Set("ncalc:!(" + c.Substring(6) + ")", true);
                     var neg = ScriptNegation(c);

@@ -87,6 +87,7 @@ namespace User.FXProRpmSync
         private readonly Dictionary<string, CarLedProfile> profileCache = new Dictionary<string, CarLedProfile>();
         private readonly object sync = new object();
         internal object SyncRoot => sync;
+        private long dataRateFrom; private int dataRateCount;
         private long lastDataTicks; // last DataUpdate with a car, for "driving" checks on the worker
         private long lastGameTicks; // last DataUpdate where SimHub reported a running game (plugin enabled or not)
         private volatile string runningGameName;
@@ -233,6 +234,9 @@ namespace User.FXProRpmSync
         /// <summary>Which wheels are connected (their own USB, or SimPro listing them on the base), every 2 s.</summary>
         internal WheelDetector Detector { get; private set; }
         private long lastUsbPublishTicks, lastAtsrTicks, lastFormulaTicks, lastWheelTeleTicks;
+        private string[] lastFormulaBinds;
+        private long formulaRoundFrom;
+        private int formulaCursor;
         private readonly SimProTelemetry wheelTele = new SimProTelemetry();
         private long wheelTeleTicks;
 
@@ -450,21 +454,49 @@ namespace User.FXProRpmSync
         public void DataUpdate(PluginManager pluginManager, ref GameData data)
         {
             if (InitError != null) return;
+            // how often SimHub's data comes (10 a second without a licence, 60 with): a dash can't show more than that
+            if (data.GameRunning && data.NewData != null)
+            {
+                long tk = DateTime.UtcNow.Ticks;
+                if (dataRateFrom == 0 || tk - dataRateFrom > TimeSpan.TicksPerSecond * 5) { dataRateFrom = tk; dataRateCount = 0; }
+                dataRateCount++;
+                if (tk - dataRateFrom >= TimeSpan.TicksPerSecond * 2)
+                {
+                    UsbController.DataHz = dataRateCount / ((tk - dataRateFrom) / (double)TimeSpan.TicksPerSecond);
+                    dataRateFrom = tk; dataRateCount = 0;
+                }
+            }
             if (feedOn) WriteFeed(pluginManager, data);
             if (Calibrator != null) try { FeedCalibration(data); } catch (Exception ex) { SimHub.Logging.Current.Debug("[FXProRpmSync] calibration: " + ex.Message); }
-            if (Settings.Usb.Enabled && Usb != null && DateTime.UtcNow.Ticks - lastUsbPublishTicks >= TimeSpan.FromMilliseconds(30).Ticks)
+            if (Settings.Usb.Enabled && Usb != null && DateTime.UtcNow.Ticks - lastUsbPublishTicks >= TimeSpan.FromMilliseconds(Usb.DashRate > 30 ? 10 : 30).Ticks) // (a 60 fps dash: every data update)
             {
                 lastUsbPublishTicks = DateTime.UtcNow.Ticks;
                 try
                 {
                     // SimHub formulas of imported dashes: evaluated 10 times a second (the dash's rate), reused between
                     var binds = Usb.Props;
-                    if (binds.Length > 0 && DateTime.UtcNow.Ticks - lastFormulaTicks >= TimeSpan.FromMilliseconds(100).Ticks)
+                    // (at once when what's read changed: a dash that reads only the pages shown was flipped)
+                    bool changed = !ReferenceEquals(binds, lastFormulaBinds);
+                    if (changed) { lastFormulaBinds = binds; formulaCursor = 0; }
+                    if (binds.Length > 0 && (changed || formulaCursor > 0 || DateTime.UtcNow.Ticks - lastFormulaTicks >= TimeSpan.FromMilliseconds(100).Ticks))
                     {
-                        lastFormulaTicks = DateTime.UtcNow.Ticks;
+                        if (formulaCursor == 0) { lastFormulaTicks = DateTime.UtcNow.Ticks; formulaRoundFrom = lastFormulaTicks; }
                         formulas.SetJavascriptDirectory(Usb.ScriptsFolder);
-                        foreach (var b in binds)
+                        // A dash that reads its pages as shown (PagedBindings: hundreds of scripts) also gets a time
+                        // limit here: a round that takes longer goes on at the next update, so SimHub's data thread
+                        // never waits more than a few ms for it. Any other dash: every formula, every round, as ever.
+                        long limit = Usb.FormulaBudgetMs > 0 ? Usb.FormulaBudgetMs * TimeSpan.TicksPerMillisecond : long.MaxValue;
+                        long started = DateTime.UtcNow.Ticks;
+                        int i = formulaCursor;
+                        for (; i < binds.Length; i++)
+                        {
+                            if (i > formulaCursor && DateTime.UtcNow.Ticks - started >= limit) break;
+                            var b = binds[i];
                             if (SimHubFormulas.IsFormula(b)) formulaResults[b] = formulas.Eval(b);
+                        }
+                        formulaCursor = i >= binds.Length ? 0 : i;
+                        // (diagnostics: how long one round of every formula takes, start to end)
+                        if (formulaCursor == 0) { UsbController.FormulaRoundMs = (DateTime.UtcNow.Ticks - formulaRoundFrom) / (double)TimeSpan.TicksPerMillisecond; UsbController.FormulaCount = binds.Count(SimHubFormulas.IsFormula); }
                     }
                     Usb.Publish(DashValues.FromSimHub(data, pluginManager, binds, b => formulaResults.TryGetValue(b, out var r) ? r : null));
                 }

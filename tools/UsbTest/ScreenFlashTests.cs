@@ -22,8 +22,62 @@ static class ScreenFlashTests
         Check("screen: 1.3.11 is recorded and pairs with wheel app 1.3.11", img?.WheelApp == "1.3.11");
         if (img == null) return;
 
+        // what the screen says it is, and whether a header may go to it
+        var own = ScreenIdentity.Parse("comok 0,1089-0,TJC8048X543_011N,264,10501,63035011BE1F435,128974848-0");
+        Check("screen: its answer to `connect` is read (model, firmware, flash size)",
+            own != null && own.Model == "TJC8048X543_011N" && own.Firmware == "264" && own.Flash == "128974848" && !own.ToString().Contains("63035011BE1F435"), own?.ToString());
+        Check("screen: a screen that says what the recorded image's does gets its header", img.Mismatch(own) == null, img.Mismatch(own) ?? "");
+        var otherScreen = ScreenIdentity.Parse("comok 0,1089-0,TJC8048X543_011N,258,10501,AAAA,128974848-0");
+        Check("screen: another firmware version is a mismatch, in words", img.Mismatch(otherScreen) != null && img.Mismatch(otherScreen).Contains("258") && img.Mismatch(otherScreen).Contains("264"), img.Mismatch(otherScreen) ?? "");
+        Check("screen: another model is a mismatch", img.Mismatch(ScreenIdentity.Parse("comok 1,30601-0,NX3224T024_011R,163,61488,DE6064B7E70C6521,4194304")) != null);
+        Check("screen: an answer that can't be read isn't a mismatch (the upload goes on as before)", ScreenIdentity.Parse("1A FF") == null && ScreenIdentity.Parse(null) == null && img.Mismatch(null) == null);
+        {
+            var st = new UsbSettings();
+            ScreenFlasher.Record(st, img, "ramfs", "refused", otherScreen);
+            Check("screen: a refused header isn't in the ledger (nothing was sent)", (st.ScreenFlashes?.Count ?? 0) == 0);
+            ScreenFlasher.Record(st, img, "ramfs", "sent", own);
+            Check("screen: an upload's record says what the screen said it was", st.ScreenFlashes.Count == 1 && st.ScreenFlashes[0].Screen == own.ToString());
+        }
+
         var stock = img.Build("stock");
         var ramfs = img.Build("ramfs");
+        // the whole image fetched by the plugin: only what is the recorded image byte for byte is kept
+        Check("screen: the recorded image says where the whole image is fetched from (https, a release asset)",
+            img.FullUrl != null && img.FullUrl.StartsWith("https://github.com/fxunleashed/") && img.FullUrl.Contains("/releases/download/"), img.FullUrl ?? "none");
+        {
+            var keep = ScreenImage.FullUrlOverride;
+            var junk = Path.Combine(Path.GetTempPath(), "fx-not-an-image-" + Guid.NewGuid().ToString("N") + ".tft");
+            try
+            {
+                File.WriteAllBytes(junk, new byte[70000]);
+                ScreenImage.FullUrlOverride = junk;
+                var why = img.DownloadFull(null);
+                Check("screen: a download that isn't the recorded image is refused and nothing is kept", why != null && !File.Exists(Path.Combine(ScreenImage.FullImageFolder, "download.tft")), why ?? "accepted");
+                ScreenImage.FullUrlOverride = Path.Combine(Path.GetTempPath(), "fx-missing-" + Guid.NewGuid().ToString("N") + ".zip");
+                Check("screen: a download that fails says so (no exception)", img.DownloadFull(null) != null);
+                var real = Environment.GetEnvironmentVariable("FXPRO_STOCK_TFT");
+                if (!string.IsNullOrEmpty(real) && File.Exists(real))
+                {
+                    bool had = img.HasFullImage;
+                    ScreenImage.FullUrlOverride = real;
+                    double last = -1; var ok = img.DownloadFull(f => last = f);
+                    Check("screen: the real image, fetched, is checked and kept", ok == null && img.HasFullImage, ok ?? "");
+                    if (!had) try { File.Delete(img.FullImagePath); } catch { }
+                }
+                // the published file itself, over the network (only when asked: FXPRO_TEST_DOWNLOAD=1)
+                if (Environment.GetEnvironmentVariable("FXPRO_TEST_DOWNLOAD") == "1")
+                {
+                    bool hadIt = img.HasFullImage; string keepFile = img.FullImagePath + ".keep";
+                    if (hadIt) File.Move(img.FullImagePath, keepFile);
+                    try { ScreenImage.FullUrlOverride = null; var net = img.DownloadFull(null); Check("screen: the published image downloads, is the recorded one and is kept", net == null && img.HasFullImage, net ?? ""); }
+                    finally { try { if (hadIt) { if (File.Exists(img.FullImagePath)) File.Delete(img.FullImagePath); File.Move(keepFile, img.FullImagePath); } else File.Delete(img.FullImagePath); } catch { } }
+                }
+            }
+            finally { ScreenImage.FullUrlOverride = keep; try { File.Delete(junk); } catch { } }
+        }
+        Check("firmware notice: a release tag is read as its build", FirmwareUpdates.BuildOf("build10") == 10 && FirmwareUpdates.BuildOf("build9") == 9 && FirmwareUpdates.BuildOf("screen-1.3.11") == null && FirmwareUpdates.BuildOf(null) == null);
+        Check("firmware notice: nothing is said until the newest build is known, or about a wheel whose build isn't", FirmwareUpdates.Notice(9) == null || FirmwareUpdates.LatestBuild != null);
+        Check("firmware notice: no notice for an unknown or stock wheel", FirmwareUpdates.Notice(null) == null && FirmwareUpdates.Notice(0) == null);
         Check("screen: stock block 0 matches its pinned sha256", ScreenImage.Sha256(stock) == img.Blocks["stock"]);
         Check("screen: ramfs block 0 matches its pinned sha256 (same as screen_header.py)", ScreenImage.Sha256(ramfs) == img.Blocks["ramfs"]);
         var diff = Enumerable.Range(0, ScreenImage.Block0).Where(i => stock[i] != ramfs[i]).ToList();

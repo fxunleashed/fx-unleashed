@@ -32,10 +32,10 @@ namespace User.FXProRpmSync
         /// <summary>What the screen takes to draw one pixel of a picture (JPEG decode and copy), in microseconds. The first value
         /// is what the first animation on the wheel implied: 460 x 460 steps every 200 ms ran at half speed, 1.9 us a pixel.
         /// Lower it while the animation keeps its speed (/api/wheel/gif?cost=...), raise it if the screen still falls behind.</summary>
-        public static double MicrosecondsPerPixel = 1.9;
+        public static double MicrosecondsPerPixel = 0.2; // (measured on the wheel 2026-12-05: 0.34 for a 160 x 160 picture; 1.9 before, a guess)
 
         /// <summary>The cost of a draw whatever its size (commands, the screen's refresh), in ms.</summary>
-        public static double FixedMs = 5;
+        public static double FixedMs = 7.5; // (2026-12-05, pictures queued and drawn back to back: a JPEG is 7.5 ms whatever its size, + 0.2 us a pixel)
 
         /// <summary>Steps drawn, steps skipped to catch up, since the plugin started (the API shows them).</summary>
         public static long StepsDrawn, StepsSkipped;

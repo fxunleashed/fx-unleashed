@@ -32,6 +32,7 @@ namespace User.FXProRpmSync
         [DllImport("kernel32.dll", SetLastError = true)] internal static extern bool WriteFile(SafeFileHandle h, byte[] b, int n, out int w, IntPtr o);
         [DllImport("kernel32.dll", SetLastError = true)] internal static extern bool ReadFile(SafeFileHandle h, byte[] b, int n, out int r, IntPtr o);
         [DllImport("hid.dll", SetLastError = true)] private static extern bool HidD_GetFeature(SafeFileHandle h, byte[] b, int n);
+        internal static bool GetFeature(SafeFileHandle h, byte[] b) => HidD_GetFeature(h, b, b.Length);
         [DllImport("hid.dll", SetLastError = true)] private static extern bool HidD_SetFeature(SafeFileHandle h, byte[] b, int n);
         [DllImport("hid.dll")] private static extern bool HidD_GetProductString(SafeFileHandle h, byte[] b, int n);
 
@@ -232,6 +233,16 @@ namespace User.FXProRpmSync
             }
         }
 
+        /// <summary>The last byte of the F1 status report (the wheel's status word's low byte), or -1.</summary>
+        public int StatusByte()
+        {
+            lock (lk)
+            {
+                var b = new byte[33]; b[0] = 0xF1;
+                return FxUsb.GetFeature(h, b) ? b[32] : -1;
+            }
+        }
+
         /// <summary>F2 09: up to 61 bytes to the screen, as they are (whole commands with terminators).</summary>
         public void ScreenBytes(byte[] data, int count)
         {
@@ -266,8 +277,9 @@ namespace User.FXProRpmSync
         /// </summary>
         public void SetScreenUart(int baud)
         {
-            uint brr = baud == 512000 ? 0x08Cu : baud == 115200 ? 0x271u : baud == 9600 ? 0x1D4Cu : 0;
-            if (brr == 0) throw new ArgumentException("512000, 115200 or 9600");
+            // (921600: 72 MHz / 78 = 923,077, 0.16 % off; the screen's own table goes up to it)
+            uint brr = baud == 921600 ? 0x04Eu : baud == 512000 ? 0x08Cu : baud == 115200 ? 0x271u : baud == 9600 ? 0x1D4Cu : 0;
+            if (brr == 0) throw new ArgumentException("921600, 512000, 115200 or 9600");
             uint rel = unchecked(Usart1Brr - 0x08020000u);
             var r = new byte[65]; r[0] = 0xF2; r[1] = 0x0A; r[2] = 4;
             r[3] = (byte)rel; r[4] = (byte)(rel >> 8); r[5] = (byte)(rel >> 16); r[6] = (byte)(rel >> 24);
@@ -292,6 +304,14 @@ namespace User.FXProRpmSync
         void Flush();
     }
 
+    /// <summary>A sink that knows how much the screen may still have waiting in its buffer (FrameHold's atoms ask).</summary>
+    internal interface IAtomGate
+    {
+        /// <summary>An update of this many bytes can be sent between `com_stop` and `com_star`: with what the screen
+        /// may not have carried out yet it stays far inside its 4 KB buffer.</summary>
+        bool AtomRoom(int bytes);
+    }
+
     /// <summary>
     /// "Host owns the screen" (build 3+): while active, the wheel's own screen output is dropped and only our commands
     /// reach the screen. Active = mode word set AND a USB screen packet in the last 1000 ms, so a keepalive runs every
@@ -300,7 +320,7 @@ namespace User.FXProRpmSync
     /// draws small fills, and what overflows the screen's input is lost. After a `page` command the screen loads the page,
     /// so nothing is sent for 150 ms.
     /// </summary>
-    internal sealed class FxHostScreen : IScreenSink, IDisposable
+    internal sealed class FxHostScreen : IScreenSink, IAtomGate, IDisposable
     {
         private const uint ModeAddress = FxConnection.Ctrl + 4;
         private const uint Magic = 0x46585331; // 'FXS1'
@@ -310,6 +330,10 @@ namespace User.FXProRpmSync
         private int count;
         private Timer keepalive;
         private DateTime lastSend;
+        /// <summary>The keepalive says compact mode again each time (see Tick). Off: for measurements.</summary>
+        public static bool Reassert = true;
+        /// <summary>Diagnostics: the longest pause between two screen packets since it was last read, and how many were over 900 ms.</summary>
+        public double MaxGapMs; public int LongGaps;
         public long Bytes;
         private bool onPage0, skipVis;
 
@@ -324,6 +348,86 @@ namespace User.FXProRpmSync
         public Action Waiting;
 
         public FxHostScreen(FxConnection c) { this.c = c; }
+
+        /// <summary>
+        /// Reports sent full (61 bytes), commands running on from one into the next. USB takes ~496 reports a second however
+        /// full they are; with whole commands only, a report carried ~45 bytes (two fills, or one text) and the screen got
+        /// ~21 KB/s of the 25 the pacing allows. Off: whole commands per report, as before.
+        /// </summary>
+        public static bool FillReports = true;
+
+        /// <summary>
+        /// Compact mode (wheel patch build 10, FxLink / CompactCodec): reports carry binary commands and the wheel writes
+        /// the screen's text for them, so the screen gets about twice what USB carries. Paced by the text the wheel
+        /// writes, at this many bytes a second: its UART to the screen takes ~51,000 and its ring 5000.
+        /// </summary>
+        public static double CompactRate = 44000;
+        /// <summary>The pace that ran clean on the wheel (2026-12-05) at each link speed: at 512000 nothing was skipped at
+        /// 44,000 and 3 % at 48,000; at 921600 nothing at 70,000 and 1 % at 76,000.</summary>
+        public const double CompactRate512 = 44000, CompactRate921 = 68000;
+        private readonly CompactCodec codec = new CompactCodec();
+        private bool compact, countersCleared;
+        private double pendingText;     // the text the commands waiting in `pending` become on the wheel
+        /// <summary>Compact mode is on; and the bytes of screen text sent so far (in compact mode more than Bytes).</summary>
+        public bool Compact => compact;
+        public long TextBytes;
+
+        /// <summary>Switches compact mode on. Only for a wheel whose expander was read back intact (FxLink.ExpanderIntact).</summary>
+        public void EnableCompact()
+        {
+            lock (lk)
+            {
+                if (compact) return;
+                if (count > 0) SendNow(count);
+                codec.Reset();
+                c.ScreenBytes(pending, 0);   // (a fresh packet: the wheel takes the mode only from a PC that is sending)
+                if (!countersCleared) { c.WriteRam(FxLink.DroppedAt, new byte[8]); countersCleared = true; } // (RAM is random at power-on)
+                c.WriteRam(FxLink.CompactAt, BitConverter.GetBytes(FxLink.CompactMagic));
+                lastSend = DateTime.UtcNow;
+                compact = true;
+            }
+        }
+
+        /// <summary>The speed of the wheel's UART to the screen now (512000 unless SetLinkSpeed changed it).</summary>
+        public int LinkSpeed { get; private set; } = 512000;
+
+        /// <summary>
+        /// Changes the speed between the wheel and the screen (512000 or 921600): the screen is told at the old speed
+        /// (`baud=`, not saved: a power cycle is 512000 again), the wheel's ring is given time to send it, then the
+        /// wheel's own UART is set. Both ends stay at the new speed until this is called again or the wheel is powered off.
+        /// </summary>
+        public void SetLinkSpeed(int baud)
+        {
+            if (baud != 512000 && baud != 921600) throw new ArgumentException("512000 or 921600");
+            lock (lk)
+            {
+                if (baud == LinkSpeed) return;
+                if (count > 0) SendNow(count);
+                Thread.Sleep(150);                       // everything sent so far out of the wheel's ring
+                Cmd("baud=" + baud.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                if (count > 0) SendNow(count);
+                Thread.Sleep(60);                        // the command itself out, and the screen switched
+                c.SetScreenUart(baud);
+                LinkSpeed = baud;
+                Thread.Sleep(30);
+                lastSend = DateTime.UtcNow.AddSeconds(-2); // (the pauses: compact mode is set again before the next report)
+            }
+        }
+
+        /// <summary>The wheel's UART set to `baud` without telling the screen (it didn't follow the last change).</summary>
+        public void AssumeLinkSpeed(int baud) { lock (lk) { c.SetScreenUart(baud); LinkSpeed = baud; Thread.Sleep(30); } }
+
+        /// <summary>Back to plain text (the reports already sent are expanded first: the wheel takes them in order).</summary>
+        public void DisableCompact()
+        {
+            lock (lk)
+            {
+                if (!compact) return;
+                if (count > 0) SendNow(count);
+                compact = false;
+                c.WriteRam(FxLink.CompactAt, BitConverter.GetBytes(0u));
+            }
+        }
 
         /// <summary>
         /// When the wheel last sent a button report (UTC ticks; 0 = not known, no reader), for the gaps that let its reports
@@ -379,9 +483,12 @@ namespace User.FXProRpmSync
         /// Stops the wheel's own screen output. The wheel sends each command as two writes (text, then FF FF FF), so
         /// taking over can leave half a command in the screen's parser; a lone terminator 30 ms later clears it.
         /// </summary>
-        public void Take()
+        public void Take(bool endHold = false)
         {
             lock (lk) SendNow(0);
+            // (compact mode left on by a session that didn't end cleanly: off, before anything is sent as text)
+            compact = false;
+            c.WriteRam(FxLink.CompactAt, BitConverter.GetBytes(0u));
             c.WriteRam(ModeAddress, BitConverter.GetBytes(Magic));
             ScreenMirror.Held(true);
             if (keepalive == null) keepalive = new Timer(_ => Tick(), null, 250, 250);
@@ -391,12 +498,19 @@ namespace User.FXProRpmSync
                 pending[0] = pending[1] = pending[2] = 0xFF;
                 SendNow(3);
             }
+            // a frame left held (SimHub closed or the cable pulled in the middle of an update): the panel would stay as it
+            // was whatever is drawn, until the wheel is switched off. Harmless when nothing is held.
+            if (endHold) { Cmd("com_star"); Cmd("ref_star"); Flush(); }
         }
 
         /// <summary>Gives the screen back; `page` = what to show first (the wheel only re-sends its page on a change).</summary>
         public void Release(string page = "page dp")
         {
-            try { if (page != null) { Cmd(page); Flush(); } } catch { }
+            try { if (page != null) { Cmd("com_star"); Cmd("ref_star"); Cmd(page); Flush(); } } catch { } // (null: nothing at all is sent, the screen flasher's case)
+            try { DisableCompact(); } catch { }
+            // (the status word back to what it holds between sessions: the RAM drive's power token)
+            try { if (Mirror) { DisableMirror(); c.WriteRam(FxUsb.MarkerWord, BitConverter.GetBytes(FxLink.StatusWord())); } } catch { }
+            try { if (LinkSpeed != 512000) SetLinkSpeed(512000); } catch { }
             keepalive?.Dispose();
             keepalive = null;
             ScreenMirror.Held(false);
@@ -405,7 +519,19 @@ namespace User.FXProRpmSync
 
         private void Tick()
         {
-            try { lock (lk) if ((DateTime.UtcNow - lastSend).TotalMilliseconds > 200 && count == 0) SendNow(0); }
+            try
+            {
+                lock (lk)
+                {
+                    if ((DateTime.UtcNow - lastSend).TotalMilliseconds > 200 && count == 0) SendNow(0);
+                    // Compact mode said again, four times a second: the wheel ends it by itself when it takes the PC for
+                    // gone, and on the wheel (2026-12-05, build 11) it did so while packets were going every 250 ms. The
+                    // plugin can't see that, and what it sends from then on reaches the screen as raw binary: nothing
+                    // drawn, the screen answering 1A and 24 until SimHub was restarted. One small report keeps it to a
+                    // quarter of a second.
+                    if (compact && count == 0 && Reassert) c.WriteRam(FxLink.CompactAt, BitConverter.GetBytes(FxLink.CompactMagic));
+                }
+            }
             catch { }
         }
 
@@ -428,14 +554,60 @@ namespace User.FXProRpmSync
             if (len > 61) throw new ArgumentException("screen command too long (max 58 characters): " + cmd);
             lock (lk)
             {
-                if (count + len > 61) SendNow(count);
-                Array.Copy(b, 0, pending, count, b.Length);
-                pending[count + b.Length] = pending[count + b.Length + 1] = pending[count + b.Length + 2] = 0xFF;
-                count += len;
+                TextBytes += len;
+                if (compact)
+                {
+                    // whole binary commands only: the wheel expands a report by itself, without the one before
+                    foreach (var op in codec.Encode(cmd))
+                    {
+                        if (count + op.Length > 61) SendNow(count);
+                        Array.Copy(op, 0, pending, count, op.Length);
+                        count += op.Length;
+                    }
+                    pendingText += len;
+                }
+                else if (!FillReports)
+                {
+                    if (count + len > 61) SendNow(count);
+                    Array.Copy(b, 0, pending, count, b.Length);
+                    pending[count + b.Length] = pending[count + b.Length + 1] = pending[count + b.Length + 2] = 0xFF;
+                    count += len;
+                }
+                else
+                    // every report full: a command that doesn't fit the rest of one goes on in the next (the wheel passes
+                    // the bytes to the screen as a stream, as it does a file's)
+                    for (int o = 0; o < len; )
+                    {
+                        if (count == 61) SendNow(61);
+                        int n = Math.Min(61 - count, len - o);
+                        for (int k = 0; k < n; k++, o++) pending[count + k] = o < b.Length ? b[o] : (byte)0xFF;
+                        count += n;
+                    }
                 // smoothed shapes (draw_h, cirs) keep the screen busy for ~2 us a pixel: that time is paid as bytes, so
                 // what follows waits (unpaced, a burst of ovals overflowed the screen's input: FXProDashes screen-commands.md)
                 double smooth = ScreenShapes.SmoothPixels(cmd);
                 if (smooth > 0) credit -= smooth * ScreenShapes.SecondsPerSmoothPixel * Rate;
+                // So does everything else, a little: a picture (a JPEG ~8 ms, measured), a frame shown on demand (15 ms),
+                // big text (3 ms for a lap time in a 58 px font). The screen's time for each command is kept as a ledger
+                // (ScreenModel): when what's been sent is more than MaxLeadMs ahead of what the screen can have done, the
+                // next command waits. Sent faster than that it piles up in the screen's 4 KB buffer, which drops what
+                // doesn't fit (garbled drawing; on the wheel 2026-12-05 a busy dash forced to 60 updates a second).
+                else if (PacePictures)
+                {
+                    double t = pace.Elapsed.TotalSeconds;
+                    if (screenBusyUntil < t) screenBusyUntil = t;
+                    double model = ScreenModel.Seconds(cmd, ScreenTiles.SizeOf);
+                    ModelSeconds += model; Commands++;
+                    if (model > 0) drewSinceFlush = true;
+                    screenBusyUntil += model * ScreenTimeMargin;
+                    double lead = screenBusyUntil - t - MaxLeadMs / 1000.0;
+                    if (lead > 0)
+                    {
+                        if (count > 0) SendNow(count);
+                        ScreenWaits++; ScreenWaitMs += lead * 1000;
+                        Pause(Math.Min(250, (int)Math.Ceiling(lead * 1000)));
+                    }
+                }
                 if (cmd.StartsWith("page ", StringComparison.Ordinal))
                 {
                     SendNow(count);
@@ -445,7 +617,182 @@ namespace User.FXProRpmSync
             }
         }
 
-        public void Flush() { lock (lk) if (count > 0) SendNow(count); }
+        public void Flush()
+        {
+            lock (lk)
+            {
+                // The marker behind a dash update rides in the update's last report (WantMarker): sent in a report of
+                // its own a moment later, the screen has already run out of commands and started showing the frame
+                // (up to a refresh of the panel), and answers the marker only after that: too late for the next update's
+                // look, one frame in six on the wheel.
+                if (markerWanted && Mirror && !markerOut && !querying && count > 0)
+                {
+                    markerWanted = false;
+                    Cmd("printh 5A");
+                    markerOut = true; textAtMarker = TextBytes;
+                }
+                // what was drawn the screen then shows, at its own time: it waits for the panel and copies the frame,
+                // and takes nothing meanwhile (~6 ms an update on average, measured through build 11's gate). In the ledger,
+                // so a link that can't see the screen's answers doesn't send it more than it can do.
+                if (drewSinceFlush && PacePictures)
+                {
+                    drewSinceFlush = false;
+                    double t = pace.Elapsed.TotalSeconds;
+                    if (screenBusyUntil < t) screenBusyUntil = t;
+                    screenBusyUntil += ShowSeconds;
+                }
+                FlushCore();
+            }
+        }
+
+        private void FlushCore() { lock (lk) if (count > 0) SendNow(count); }
+
+        /// <summary>The next Flush that has something to send ends with the marker (the controller, before a dash update).</summary>
+        public void WantMarker() { lock (lk) markerWanted = Mirror && !markerOut; }
+        private bool markerWanted;
+
+        // ---------- what the screen has really done (wheel patch build 11: FxLink.ServiceBuild) ----------
+        //
+        // The wheel counts the bytes the screen answers and shows the count in its status report. Behind every dash
+        // update goes `printh 5A`, which the screen answers with one byte when it gets to it: the count going up by one
+        // says the screen has carried out everything sent before that marker. So before the next update one status read
+        // tells whether the screen is done with the last (if not, the update is left out: the screen is never sent more
+        // than a frame ahead, whatever a command really costs it), and what may still wait in its buffer is at most what
+        // was sent after the marker. Only with that known is an update sent as an atom (FrameHold.Atoms): a `com_star`
+        // that didn't fit the screen's buffer would leave it waiting until the wheel is power cycled (seen 2026-12-05,
+        // before this existed).
+
+        /// <summary>The wheel shows the screen's answer count (build 11's `service` is on).</summary>
+        public bool Mirror { get; private set; }
+        private int echoBase = -1;
+        private bool markerOut, confirmed;
+        private long textAtMarker, pendingFrom;
+        /// <summary>Updates left out because the screen wasn't done with the one before, resyncs after answers that
+        /// weren't the marker's, markers answered (diagnostics).</summary>
+        public long FramesWaited, Resyncs, MarkersAnswered, GateReads, GateReadTicks;
+        public double GateReadMs => GateReads == 0 ? 0 : GateReadTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency / GateReads;
+        /// <summary>The most bytes the screen may have waiting, atom included (its buffer is 4096).</summary>
+        public static int AtomLimit = 3000;
+        /// <summary>No atoms for the rest of this session: the screen's count went wrong once (an answer that didn't come,
+        /// or one that wasn't the marker's), so it isn't trusted with `com_stop` again.</summary>
+        public bool AtomsBarred { get; private set; }
+        public void BarAtoms() { lock (lk) AtomsBarred = true; }
+
+        public void EnableMirror()
+        {
+            lock (lk)
+            {
+                Flush();
+                c.WriteRam(FxLink.MirrorAt, BitConverter.GetBytes(FxLink.MirrorMagic));
+                Thread.Sleep(8);
+                echoBase = c.StatusByte();
+                markerOut = confirmed = false;
+                Mirror = echoBase >= 0;
+            }
+        }
+
+        public void DisableMirror()
+        {
+            lock (lk)
+            {
+                if (!Mirror) return;
+                Mirror = false; markerOut = confirmed = false;
+                try { c.WriteRam(FxLink.MirrorAt, new byte[4]); } catch { }
+            }
+        }
+
+        /// <summary>After a query (the wheel switched `service` off to leave its answer in the status word): on again,
+        /// counting from where it is now.</summary>
+        public void RearmMirror()
+        {
+            lock (lk) { if (Mirror) EnableMirror(); querying = false; }
+        }
+
+        /// <summary>A query is about to borrow the status word: its byte isn't the screen's count until RearmMirror.</summary>
+        public void SuspendMirror() { lock (lk) { querying = true; confirmed = false; } }   // (under the lock: no read of the count is under way)
+        private volatile bool querying;
+
+        /// <summary>The marker behind an update (when the last one has been answered).</summary>
+        public void SendMarker()
+        {
+            lock (lk)
+            {
+                markerWanted = false;
+                if (!Mirror || markerOut) return;
+                // (nothing sent since the last marker was answered: the screen has nothing to catch up with)
+                if (confirmed && TextBytes == textAtMarker) return;
+                Cmd("printh 5A");
+                Flush();
+                markerOut = true; textAtMarker = TextBytes;
+            }
+        }
+
+        /// <summary>
+        /// True when the screen has carried out everything up to the last marker (or no marker is out, or the wheel
+        /// can't tell: then as it always was). False: it's still busy with what it has; don't send the next update yet.
+        /// </summary>
+        public bool ScreenCaughtUp()
+        {
+            lock (lk)
+            {
+                if (!Mirror || !markerOut) return true;
+                // (the PC is asking the wheel something: no count to read; go on as a link that can't tell, without atoms)
+                if (querying) { confirmed = false; return true; }
+                long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                int now = c.StatusByte();
+                GateReads++; GateReadTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+                if (now < 0) return true;
+                int d = (now - echoBase) & 0xFF;
+                if (d == 0) { FramesWaited++; return false; }
+                if (d == 1)
+                {
+                    echoBase = now; markerOut = false; confirmed = true; pendingFrom = textAtMarker; MarkersAnswered++;
+                    return true;
+                }
+                // More than the marker's one byte: the screen said something else too (an error code, a file's
+                // acknowledgements, or the PC asked the wheel something meanwhile). Whether the marker is among it can't
+                // be told: wait until it has been quiet for a moment, count from there, and prove it with a new marker.
+                Resyncs++;
+                confirmed = false; AtomsBarred = true;
+                var t = System.Diagnostics.Stopwatch.StartNew();
+                long quietSince = t.ElapsedMilliseconds;
+                while (t.ElapsedMilliseconds < 400 && t.ElapsedMilliseconds - quietSince < 40)
+                {
+                    Thread.Sleep(5);
+                    int again = c.StatusByte();
+                    if (again != now) { now = again; quietSince = t.ElapsedMilliseconds; }
+                }
+                echoBase = now; markerOut = false;
+                return true;
+            }
+        }
+
+        /// <summary>The wheel's count of bytes the screen has answered (its low byte), or -1 (measurements).</summary>
+        public int AnswerCount() { lock (lk) return Mirror ? c.StatusByte() : -1; }
+
+        public bool AtomRoom(int bytes)
+        {
+            // the wheel's count says the screen caught up, AND the ledger of the screen's time says it has nothing left to
+            // do, AND nothing has gone wrong with the count this session: an atom sent to a screen that is behind can leave
+            // it stopped for good
+            lock (lk) return Mirror && confirmed && !markerOut && !querying && !AtomsBarred && TextBytes - pendingFrom + bytes + 64 <= AtomLimit
+                             && screenBusyUntil - pace.Elapsed.TotalSeconds <= 0.010;
+        }
+
+        /// <summary>Commands are paced by the time the screen takes for them (the default): see Cmd.</summary>
+        public static bool PacePictures = true;
+        /// <summary>How far ahead of the screen (by the ledger) sending may run, in ms: 25 ms is under 2 KB at the fastest link.</summary>
+        public static int MaxLeadMs = 25;
+        /// <summary>The ledger counts the modelled times with this factor (they're measured, with some spread).</summary>
+        public static double ScreenTimeMargin = 1.2;
+        private double screenBusyUntil;
+        private bool drewSinceFlush;
+        /// <summary>The ledger's allowance for the screen showing an update's frame.</summary>
+        public static double ShowSeconds = 0.006;
+        /// <summary>The model's time for everything sent so far, and the commands (diagnostics: against what the screen really took).</summary>
+        public double ModelSeconds; public long Commands;
+        /// <summary>Times sending waited for the screen, and for how long in all (diagnostics).</summary>
+        public static long ScreenWaits; public static double ScreenWaitMs;
 
         /// <summary>
         /// Bytes to the screen as they are (no terminators): a file's data while the screen is in its upload mode
@@ -458,6 +805,17 @@ namespace User.FXProRpmSync
             lock (lk)
             {
                 if (count > 0) SendNow(count);
+                // (a file's bytes go to the screen as they are: compact mode off around them)
+                bool wasCompact = compact;
+                if (wasCompact) DisableCompact();
+                try { RawBytes(data); }
+                finally { if (wasCompact) EnableCompact(); }
+            }
+        }
+
+        private void RawBytes(byte[] data)
+        {
+            {
                 for (int o = 0; o < data.Length; o += 61)
                 {
                     int n = Math.Min(61, data.Length - o);
@@ -475,7 +833,7 @@ namespace User.FXProRpmSync
         /// <summary>Waits `ms` with nothing sent to the screen (it is busy, e.g. writing a file), the lights kept going.</summary>
         public void Pause(int ms)
         {
-            Flush();
+            FlushCore();
             var until = pace.Elapsed.TotalMilliseconds + ms;
             while (pace.Elapsed.TotalMilliseconds < until)
             {
@@ -486,22 +844,34 @@ namespace User.FXProRpmSync
 
         private void SendNow(int n)
         {
+            // The wheel ends compact mode when no screen packet came for a second (its first packet after that goes to the
+            // screen as it is). After a pause that long, or close to it: an empty packet first, then the mode again.
+            if (compact && n > 0 && (DateTime.UtcNow - lastSend).TotalMilliseconds > 600)
+            {
+                c.ScreenBytes(pending, 0);
+                c.WriteRam(FxLink.CompactAt, BitConverter.GetBytes(FxLink.CompactMagic));
+            }
             if (n > 0)
             {
                 double t = pace.Elapsed.TotalSeconds;
                 credit = Math.Min(Burst, credit + (t - creditAt) * Rate);
                 creditAt = t;
-                while (credit < n)
+                double need = compact && pendingText > 0 ? Math.Min(Burst, Math.Max(n, pendingText * Rate / CompactRate)) : n;
+                while (credit < need)
                 {
                     try { Waiting?.Invoke(); } catch { }
                     t = pace.Elapsed.TotalSeconds;
                     credit = Math.Min(Burst, credit + (t - creditAt) * Rate);
                     creditAt = t;
-                    if (credit < n) Thread.Sleep(Math.Min(10, (int)Math.Ceiling((n - credit) * 1000 / Rate)));
+                    if (credit < need) Thread.Sleep(Math.Min(10, (int)Math.Ceiling((need - credit) * 1000 / Rate)));
                 }
-                credit -= n;
+                // (compact: what the wheel writes for this report, at the UART's pace)
+                credit -= compact && pendingText > 0 ? Math.Max(n, pendingText * Rate / CompactRate) : n;
+                pendingText = 0;
                 GiveReportsRoom();
             }
+            // (diagnostics: the longest pause between two screen packets; a second of none and the wheel takes the screen back)
+            { double gap = (DateTime.UtcNow - lastSend).TotalMilliseconds; if (lastSend != default(DateTime) && gap < 60000) { if (gap > MaxGapMs) MaxGapMs = gap; if (gap > 900) LongGaps++; } }
             c.ScreenBytes(pending, n);
             Bytes += n;
             count = 0;

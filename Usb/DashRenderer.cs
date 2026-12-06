@@ -98,6 +98,10 @@ namespace User.FXProRpmSync
         public const double BytesPerSecond = 25000;
 
         private readonly IScreenSink screen;
+        /// <summary>Each update goes out as one frame (FrameHold): nothing half drawn is ever shown.</summary>
+        private readonly FrameHold hold;
+        /// <summary>Tools: the updates are of simulated time (see FrameHold.IgnoreClock).</summary>
+        internal bool SimulatedTime { get => hold.IgnoreClock; set => hold.IgnoreClock = value; }
         private readonly DashDefinition def;
         private readonly int dx, dy;
         /// <summary>The static layer as drawn now: colour-reduced (fills) or full colour (tiles, see UseTiles).</summary>
@@ -133,6 +137,10 @@ namespace User.FXProRpmSync
             public int SolidBg;             // that background
             public bool LinesAt;            // ...drawn on its main background colour, then the lines through it put back
             public bool BandAt;             // ...over its band tile (tiles: the background drawn as a picture first)
+            public string CellText;         // the text as last drawn whole with a solid background (null: not that way)
+            public Rectangle CellArea;      // ...in this rectangle
+            public int CellColour, CellBg;  // ...in these colours
+            public long CellEpoch;          // ...when nothing but values' own texts had been drawn since (DashRenderer.Epoch)
             public int? StaticBg;           // the one colour under the box in the static layer, if it is one
             public int[] Px;                // shape pixels for Key (Transparent = not drawn)
             public int[] DrawnPx;           // the pixels it was last drawn with (Px may be refreshed before it's drawn again)
@@ -156,11 +164,47 @@ namespace User.FXProRpmSync
             // popup
             public double Until = -1;
             public Dictionary<string, string> Last = new Dictionary<string, string>();
+            // what made it draw again though it hadn't changed (Forced, and the frame budget's costs)
+            public int ForcedBy = -1;
+            public string LastKey;
+            // the frame budget: what a change of it has cost lately (bytes, with what it made draw again), the bytes of
+            // this update, and for how many updates its change has waited
+            public double Cost = -1;
+            public long FrameBytes;
+            public int Waited;
         }
+
+        /// <summary>
+        /// The frame budget: the most bytes of plain value changes (numbers, bars, label colours) one update sends. The
+        /// screen takes 25 KB/s, the dash updates 10 times a second: more than ~2.5 KB in an update and the next one is
+        /// late, and with it everything on the dash. So when the values that changed would cost more than this, the ones
+        /// drawn most recently keep their old look for this update (each waits at most <see cref="MaxWait"/> updates);
+        /// a busy dash then shows its fastest numbers a little less often instead of running slow as a whole. Things
+        /// that come and go (overlays, pages, warnings) are never held back. 0 = off.
+        /// </summary>
+        public const int PlainFrameBudgetBytes = 1500;
+        public static int FrameBudgetBytes = 1500;
+        /// <summary>The most updates a changed value waits for its turn (3: shown at least 2.5 times a second).</summary>
+        public static int MaxWait = 3;
+        /// <summary>Diagnostics (tools): when set, per element how often its change was drawn and how often held back.</summary>
+        internal Dictionary<DashElement, (int Drawn, int Waited)> Governed;
+        /// <summary>How many changes the last update held back; and (tools) the next update draws everything, budget or not.</summary>
+        /// <summary>The budget of one update at the dash's rate: the same bytes a second whatever the rate (1500 at 10 a
+        /// second, 250 at 60), and how many updates a change may wait (the same 0.3 s).</summary>
+        public int BudgetBytes => FrameBudgetBytes * 10 / def.Rate;
+        public int MaxWaitUpdates => MaxWait * def.Rate / 10;
+        internal int HeldBack;
+        internal bool Unbudgeted;
+
+        /// <summary>Diagnostics (tools): when set, counts the redraws of elements that didn't change themselves, by what
+        /// made them (an element drawn under them, or one that went): (cause, redrawn) -> times and bytes.</summary>
+        internal Dictionary<(int Cause, int Redrawn), (int Times, long Bytes)> Forced;
+        private Node causing;
 
         public DashRenderer(IScreenSink screen, DashDefinition def, int left, int top)
         {
-            this.screen = screen;
+            this.screen = hold = new FrameHold(screen);
+            hold.OnCmd = NoteCommand;
             this.def = def;
             dx = left; dy = top;
             LoadImages();
@@ -250,6 +294,27 @@ namespace User.FXProRpmSync
                 if (band.Width <= 0 || band.Height <= 0 || Uniform(richPx, Width, band) != null) continue;
                 if (DynamicUnder(band, n.Index)) continue; // what's under it changes: no fixed picture of it
                 t.Bands[n.Index] = ScreenTiles.Make(richBmp, richPx, band, TileQuality);
+            }
+            // the pieces of artwork under values as raw pixels where they fit: ~1 ms for the screen instead of a JPEG's ~8,
+            // every time the number changes (ScreenTiles.RawBands)
+            if (ScreenTiles.RawBands)
+            {
+                int extra = 0;
+                var done = new Dictionary<string, ScreenTile>();
+                foreach (var kv in t.Bands.Where(b => b.Value.Jpeg != null).OrderBy(b => b.Value.R.Width * b.Value.R.Height).ToList())
+                {
+                    if (!done.TryGetValue(kv.Value.Name, out var raw))
+                    {
+                        int size = 32 + kv.Value.R.Width * kv.Value.R.Height * 2, more = size - kv.Value.Jpeg.Length;
+                        if (size > ScreenTiles.RawTileMax || extra + more > ScreenTiles.RawDashBudget) continue;
+                        raw = ScreenTiles.RawPicture(kv.Value);
+                        if (raw == null) continue;
+                        extra += more;
+                        done[kv.Value.Name] = raw;
+                    }
+                    // (the same pixels at two places are one file, each band with its own place)
+                    t.Bands[kv.Key] = new ScreenTile { R = kv.Value.R, Name = raw.Name, Jpeg = raw.Jpeg };
+                }
             }
             // Shapes that come and go with a fixed look (pictures, ovals, frames, gradients; a plain rectangle is one fill
             // anyway; a colour formula landing on its stops counts, one look per colour), never over a bar: a picture of
@@ -1428,15 +1493,20 @@ namespace User.FXProRpmSync
         /// <summary>Page 0 (no screen timers), its objects hidden, cleared, then the static layer.</summary>
         public void DrawAll()
         {
+            // (the page first, as ever: held from the clearing on, so the dash comes up whole, or in a few steps)
             screen.Cmd("page 0");
             screen.Cmd("vis 255,0");
-            screen.Cmd("cls 0");
-            if (tilesOn) DrawTiles(new Rectangle(0, 0, Width, Height));
-            else SendFills(staticPx, Width, new Rectangle(0, 0, Width, Height), 0, 0, 0);
-            foreach (var l in staticLabels) DrawLabel(l, l.Colour);
-            foreach (var n in dynamic) { n.Shown = false; n.Sent = null; n.TextAt = null; n.BandAt = false; if (n.SegSent != null) for (int k = 0; k < n.SegSent.Length; k++) n.SegSent[k] = null; }
-            foreach (var p in popups) { p.Until = -1; p.Last.Clear(); }
-            screen.Flush();
+            hold.Begin();
+            try
+            {
+                screen.Cmd("cls 0");
+                if (tilesOn) DrawTiles(new Rectangle(0, 0, Width, Height));
+                else SendFills(staticPx, Width, new Rectangle(0, 0, Width, Height), 0, 0, 0);
+                foreach (var l in staticLabels) DrawLabel(l, l.Colour);
+                foreach (var n in dynamic) { n.Shown = false; n.Sent = null; n.TextAt = null; n.BandAt = false; if (n.SegSent != null) for (int k = 0; k < n.SegSent.Length; k++) n.SegSent[k] = null; }
+                foreach (var p in popups) { p.Until = -1; p.Last.Clear(); }
+            }
+            finally { hold.End(); screen.Flush(); }
         }
 
         private void DrawLabel(Node n, Color colour)
@@ -1451,14 +1521,34 @@ namespace User.FXProRpmSync
         /// <summary>Diagnostics (tools): told what is drawn and why, before its commands.</summary>
         internal Action<string> Trace;
 
-        /// <summary>Redraws what changed. `now` in seconds.</summary>
+        /// <summary>Redraws what changed, as one frame. `now` in seconds.</summary>
         public void Update(DashValues v, double now)
         {
+            hold.Begin();
+            try { UpdateCore(v, now); }
+            finally { hold.End(); screen.Flush(); }
+        }
+
+        private void UpdateCore(DashValues v, double now)
+        {
             current = v;
+            if (byIndex == null) { byIndex = new Node[def.Elements.Count]; foreach (var n in dynamic) byIndex[n.Index] = n; foreach (var n in popups) byIndex[n.Index] = n; }
             foreach (var p in popups) CheckPopup(p, v, now);
 
             // What each dynamic element wants to show now
-            foreach (var n in dynamic) Evaluate(n, v);
+            List<(Node N, bool Visible, string Key, Color Colour, string Text, int FillEnd)> plain = null;
+            foreach (var n in dynamic)
+            {
+                var was = (N: n, n.Visible, n.Key, n.Colour, n.Text, n.FillEnd);
+                Evaluate(n, v);
+                n.FrameBytes = 0;
+                // a plain change of something that's on the screen and stays: what the frame budget may hold back
+                if (FrameBudgetBytes > 0 && !Unbudgeted && (n.Kind == "value" || n.Kind == "bar" || n.Kind == "label") && n.Shown && was.Visible && n.Visible
+                    && n.Sent == was.Key && n.Key != was.Key && n.E.Format != "gear" && n.E.Bind != "gear")
+                    (plain ?? (plain = new List<(Node, bool, string, Color, string, int)>())).Add(was);
+            }
+            HeldBack = 0; Unbudgeted = false;
+            if (plain != null) Govern(plain);
             int dim = 0;
             foreach (var n in dims) { Evaluate(n, v); if (n.Visible) dim = Math.Max(dim, Math.Max(0, Math.Min(95, n.E.Opacity))); }
             DimPercent = dim;
@@ -1482,6 +1572,7 @@ namespace User.FXProRpmSync
             foreach (var n in dynamic)
             {
                 if (!n.Shown || n.Visible) continue;
+                causing = n;
                 var was = IsText(n) && n.TextAt.HasValue ? Ink(n) : n.R;
                 n.Shown = false; n.Sent = null; n.TextAt = null; n.BarAt = null;
                 // under a solid shape drawn after it that stays: nothing on the screen changes
@@ -1523,7 +1614,7 @@ namespace User.FXProRpmSync
             foreach (var p in popups)
                 if (p.Until >= 0 && now >= p.Until)
                 {
-                    p.Until = -1; PopupEvents++; Repaint(p.R);
+                    causing = p; p.Until = -1; PopupEvents++; Repaint(p.R);
                     // what it only partly covered wasn't drawn at all while it showed (outside it too): drawn whole now
                     foreach (var n in dynamic)
                         if (n.Shown && n.R.IntersectsWith(p.R) && !p.R.Contains(n.R)) { Invalidate(n); if (n.Kind == "bar") n.BarAt = null; }
@@ -1533,6 +1624,10 @@ namespace User.FXProRpmSync
             foreach (var n in dynamic)
             {
                 if (!n.Visible || Covered(n.R)) continue;
+                causing = n;
+                bool forced = !(n.Shown && n.Sent == n.Key) && n.ForcedBy >= 0 && n.LastKey == n.Key;
+                int forcedBy = n.ForcedBy; long forced0 = hold.Total;
+                n.ForcedBy = -1; n.LastKey = n.Key;
                 if (DrawCounts != null && !(n.Shown && n.Sent == n.Key)) DrawCounts[n.E] = (DrawCounts.TryGetValue(n.E, out var dc) ? dc : 0) + 1;
                 if (Trace != null && !(n.Shown && n.Sent == n.Key)) Trace($"#{n.Index} {n.Kind} {n.E.Name}");
                 switch (n.Kind)
@@ -1668,7 +1763,16 @@ namespace User.FXProRpmSync
                         foreach (var part in parts) DrawBar(n, part);
                         n.Shown = true; n.Sent = n.Key;
                         n.BarAt = n.FillEnd; n.BarColour = n.Colour;
-                        foreach (var part in parts) MarkAbove(n, part, keepSolidText: true); // painted over
+                        foreach (var part in parts)
+                        {
+                            // (a bent bar paints its band only: what stands beside the band in its box, another arc's band, isn't touched)
+                            if (!Bent(n.E)) { MarkAbove(n, part, keepSolidText: true); continue; } // painted over
+                            foreach (var (rect, _) in BentSlices(n, 0, n.R.Height, true))
+                            {
+                                var hit = Rectangle.Intersect(rect, part);
+                                if (hit.Width > 0 && hit.Height > 0) MarkAbove(n, hit, keepSolidText: true);
+                            }
+                        }
                         foreach (var m in dynamic)
                             if (m.Index > n.Index && SolidText(m) && m.TextAt.Value.IntersectsWith(n.R) && BackgroundIn(m.TextAt.Value, m.Index) != m.SolidBg)
                                 Invalidate(m); // the bar's edge crossed the text's centre: the text's background changes
@@ -1679,8 +1783,48 @@ namespace User.FXProRpmSync
                         n.Shown = true;
                         break;
                 }
+                // its bytes: its own, or (drawn again for another's sake) that one's
+                if (forced && forcedBy < byIndex.Length && byIndex[forcedBy] != null) byIndex[forcedBy].FrameBytes += hold.Total - forced0;
+                else n.FrameBytes += hold.Total - forced0;
+                if (forced && Forced != null)
+                {
+                    Forced.TryGetValue((forcedBy, n.Index), out var f);
+                    Forced[(forcedBy, n.Index)] = (f.Times + 1, f.Bytes + hold.Total - forced0);
+                }
             }
-            screen.Flush();
+            // what each change cost, for the next updates' budget (the dearer of the last one and the run so far)
+            if (plain != null)
+                foreach (var c in plain)
+                    if (c.N.Waited == 0 && c.N.FrameBytes > 0)
+                        c.N.Cost = c.N.Cost < 0 ? c.N.FrameBytes : Math.Max(c.N.FrameBytes, c.N.Cost * 0.8 + c.N.FrameBytes * 0.2);
+        }
+
+        private Node[] byIndex;
+
+        /// <summary>
+        /// The frame budget (FrameBudgetBytes): of the values that changed, the ones that waited longest are drawn, as many
+        /// as fit; the rest keep what they show for one more update.
+        /// </summary>
+        private void Govern(List<(Node N, bool Visible, string Key, Color Colour, string Text, int FillEnd)> changed)
+        {
+            double Cost(Node n) => n.Cost >= 0 ? n.Cost : n.Kind == "bar" ? 60 : 80;
+            double total = 0;
+            foreach (var c in changed) total += Cost(c.N);
+            var order = total <= BudgetBytes ? changed : changed.OrderByDescending(c => c.N.Waited).ThenBy(c => Cost(c.N)).ToList();
+            double used = 0;
+            foreach (var c in order)
+            {
+                var n = c.N;
+                bool draw = total <= BudgetBytes || used == 0 || n.Waited >= MaxWaitUpdates || used + Cost(n) <= BudgetBytes;
+                if (Governed != null)
+                {
+                    Governed.TryGetValue(n.E, out var g);
+                    Governed[n.E] = draw ? (g.Drawn + 1, g.Waited) : (g.Drawn, g.Waited + 1);
+                }
+                if (draw) { used += Cost(n); n.Waited = 0; continue; }
+                n.Waited++; HeldBack++;
+                n.Visible = c.Visible; n.Key = c.Key; n.Colour = c.Colour; n.Text = c.Text; n.FillEnd = c.FillEnd;
+            }
         }
 
         /// <summary>
@@ -1789,12 +1933,19 @@ namespace User.FXProRpmSync
         }
 
         /// <summary>Later dynamic elements over `n` (or over `area` of it) must be drawn again.</summary>
+        /// <summary>A bent bar's band (not just its box) reaches into `r`.</summary>
+        private bool BentHits(Node m, Rectangle r)
+        {
+            foreach (var (rect, _) in BentSlices(m, 0, m.R.Height, true)) if (rect.IntersectsWith(r)) return true;
+            return false;
+        }
+
         private void MarkAbove(Node n, Rectangle? area = null, bool keepSolidText = false)
         {
             var r = area ?? n.R;
             foreach (var m in dynamic)
                 if (m.Index > n.Index && m.Shown && m.Visible && !(keepSolidText && SolidText(m)) &&
-                    (IsText(m) && m.TextAt.HasValue ? Ink(m) : m.R).IntersectsWith(r))
+                    (IsText(m) && m.TextAt.HasValue ? Ink(m) : m.R).IntersectsWith(r) && (!Bent(m.E) || BentHits(m, r)))
                 {
                     // a shape with no pixels there (the corner of an oval's box under a blinking arrow) wasn't drawn over;
                     // but one drawn from its picture is: the picture is a rectangle, its see-through pixels filled with
@@ -1932,8 +2083,10 @@ namespace User.FXProRpmSync
         }
 
 
-        private static void Invalidate(Node m)
+        private void Invalidate(Node m)
         {
+            // diagnostics: what made an element that hadn't changed draw again (the one being drawn or taken away now)
+            if (m.Sent == m.Key && m.Shown && causing != null && causing != m) m.ForcedBy = causing.Index;
             m.Sent = null;
             m.DamageAll = true;
             m.BarAt = null;
@@ -2358,13 +2511,115 @@ namespace User.FXProRpmSync
             return under;
         }
 
+        /// <summary>
+        /// Only the characters of a number that changed are drawn again (on by default). The screen takes 0.3 ms for a
+        /// text command and ~0.4 ms more for every 58 px letter (measured, FrameHold.ScreenModel): a lap time drawn
+        /// whole 60 times a second is 3.7 ms of every 16, drawn as its one or two changed digits under 1.5.
+        /// </summary>
+        public static bool CellText = Environment.GetEnvironmentVariable("FXDASH_NO_CELLS") == null;
+        /// <summary>How many values were drawn as their changed characters only, and how many characters that left out (diagnostics).</summary>
+        public static long CellDraws, CellCharsSaved;
+
+        // Where anything but a value's own solid text has been drawn, in order: a repaint, a shape, a bar's rectangles, a
+        // picture may have drawn over a value's text without the value knowing, so its remembered text only counts while
+        // nothing has been drawn in its box since. Rectangles and texts say where they draw; anything else (a picture, a
+        // shape drawn by the screen, a page) counts as everywhere.
+        private readonly List<(long Seq, Rectangle R, int Owner)> drawnElsewhere = new List<(long, Rectangle, int)>();
+        private long drawSeq, everywhereSeq, forgottenSeq;
+        private int ownValueDraw = -1;   // the value drawing its own solid text now (its commands don't count against itself)
+        private void NoteCommand(string cmd)
+        {
+            drawSeq++;
+            bool fill = cmd.StartsWith("fill ", StringComparison.Ordinal), text = !fill && cmd.StartsWith("xstr ", StringComparison.Ordinal);
+            if (!fill && !text) { if (!cmd.StartsWith("ref_st", StringComparison.Ordinal)) everywhereSeq = drawSeq; return; }
+            int at = 5; var v = new int[4];
+            for (int k = 0; k < 4; k++)
+            {
+                int x = 0; bool neg = false, any = false;
+                if (at < cmd.Length && cmd[at] == '-') { neg = true; at++; }
+                while (at < cmd.Length && cmd[at] >= '0' && cmd[at] <= '9') { x = x * 10 + (cmd[at] - '0'); at++; any = true; }
+                if (!any) { everywhereSeq = drawSeq; return; }
+                v[k] = neg ? -x : x; at++;
+            }
+            drawnElsewhere.Add((drawSeq, new Rectangle(v[0] - dx, v[1] - dy, v[2], v[3]), ownValueDraw));
+            if (drawnElsewhere.Count > 600) { forgottenSeq = drawnElsewhere[199].Seq; drawnElsewhere.RemoveRange(0, 200); }
+        }
+        private bool DrawnOverSince(long seq, Rectangle area, int self)
+        {
+            if (everywhereSeq > seq || forgottenSeq > seq) return true;
+            for (int k = drawnElsewhere.Count - 1; k >= 0 && drawnElsewhere[k].Seq > seq; k--)
+                if (drawnElsewhere[k].Owner != self && drawnElsewhere[k].R.IntersectsWith(area)) return true;
+            return false;
+        }
+
+        private void RememberCells(Node n, Rectangle area, int colour, int bg)
+        {
+            n.CellEpoch = drawSeq;
+            n.CellText = n.Kind == "value" ? Clean(n.Text) : null; n.CellArea = area; n.CellColour = colour; n.CellBg = bg;
+        }
+
+        /// <summary>
+        /// The value's text differs from what stands on the screen in a few characters only: those are drawn, each run in
+        /// a box that is exactly its characters (so the screen has nothing to align: it lands where the whole text put
+        /// it), with the same background. Only when what was drawn is still whole on the screen (n.Sent), in the same
+        /// box, colours and font, the two texts have the same characters' widths one for one, and the text's place in
+        /// the box takes no rounding (left, right, or centred with an even gap: the screen's rounding of an odd one
+        /// isn't known). False: draw it whole.
+        /// </summary>
+        public static readonly long[] CellWhy = new long[16];
+        private bool DrawChangedCells(Node n, Rectangle area, int colour, int bg)
+        {
+            if (!CellText) return false;
+            if (n.Kind != "value" || !n.Shown || n.Sent == null || n.CellText == null || !n.SolidAt) { CellWhy[1]++; if (n.Kind != "value") CellWhy[9]++; else if (!n.Shown) CellWhy[10]++; else if (n.Sent == null) CellWhy[11]++; else if (n.CellText == null) CellWhy[12]++; else CellWhy[13]++; return false; }
+            if (n.CellArea != area || n.CellColour != colour || n.CellBg != bg || DrawnOverSince(n.CellEpoch, area, n.Index)) { CellWhy[2]++; return false; }
+            string was = n.CellText, now = Clean(n.Text);
+            int len = now.Length;
+            if (len != was.Length || len < 3 || len > 12 || was == now) { CellWhy[3]++; return false; }
+            int font = n.E.Font;
+            if (font < 0 || font >= FontMetrics.Fonts.Length) { CellWhy[4]++; return false; }
+            var m = FontMetrics.Fonts[font];
+            var w = new int[len]; int total = 0, changed = 0;
+            for (int i = 0; i < len; i++)
+            {
+                char a = was[i], b = now[i];
+                if (a < 32 || a >= 127 || b < 32 || b >= 127) { CellWhy[5]++; return false; }
+                int wa = m[a - 31], wb = m[b - 31];
+                if (wa <= 0 || wa != wb) { CellWhy[6]++; return false; }
+                w[i] = wb; total += wb;
+                if (a != b) changed++;
+            }
+            if (total > area.Width || changed * 2 > len) { CellWhy[7]++; return false; }
+            int gap = area.Width - total;
+            if (n.XCen == 1 && (gap & 1) != 0) { CellWhy[8]++; return false; }
+            int x = n.XCen == 0 ? area.X : n.XCen == 1 ? area.X + gap / 2 : area.Right - total;
+            int runs = 0;
+            for (int i = 0; i < len; )
+            {
+                if (was[i] == now[i]) { x += w[i]; i++; continue; }
+                int j = i, rw = 0;
+                while (j < len && was[j] != now[j]) rw += w[j++];
+                screen.Cmd(Xstr(new Rectangle(x, area.Y, rw, area.Height), font, colour, bg, 0, 1, now.Substring(i, j - i)));
+                x += rw; i = j; runs++;
+            }
+            CellDraws++; CellCharsSaved += len - changed;
+            return runs > 0;
+        }
+
         private void DrawValue(Node n)
         {
             int colour = DashColors.To565(n.Colour);
             // the whole box painted in one go only when nothing else is in it (a box reaching over its neighbour's text
             // would wipe it, then it's drawn again: a flash); else its text band. A label's box: always its band.
             var bg = n.Kind == "value" && !Crowded(n) ? BackgroundUnder(n) : null;
-            if (bg.HasValue) { screen.Cmd(Xstr(n.R, n.E.Font, colour, bg.Value, n.XCen, 1, n.Text)); n.TextAt = n.R; n.SolidAt = true; n.SolidBg = bg.Value; n.BandAt = false; return; }
+            if (bg.HasValue)
+            {
+                ownValueDraw = n.Index;
+                if (!DrawChangedCells(n, n.R, colour, bg.Value)) screen.Cmd(Xstr(n.R, n.E.Font, colour, bg.Value, n.XCen, 1, n.Text));
+                ownValueDraw = -1;
+                RememberCells(n, n.R, colour, bg.Value);
+                n.TextAt = n.R; n.SolidAt = true; n.SolidBg = bg.Value; n.BandAt = false; return;
+            }
+            string cellWas = n.CellText; n.CellText = null;   // (kept only by the one-colour band below)
             // Tiles: a value over a picture or several colours has its band (the background under its widest text) as
             // a tile: the band, then the text without a background. Two commands, nothing else touched (a grid tile
             // would also cover the neighbours, which would then be drawn again too). Only while the band is still the
@@ -2420,7 +2675,14 @@ namespace User.FXProRpmSync
                 for (int i = 0; i < under.Length; i++) if (under[i] != major && under[i] != Transparent && Near565(under[i], major)) under[i] = major;
                 odd = under.Count(c => c != major);
             }
-            if (strip.HasValue) screen.Cmd(Xstr(area, n.E.Font, colour, strip.Value, n.XCen, 1, n.Text));
+            if (strip.HasValue)
+            {
+                n.CellText = cellWas;
+                ownValueDraw = n.Index;
+                if (!DrawChangedCells(n, area, colour, strip.Value)) screen.Cmd(Xstr(area, n.E.Font, colour, strip.Value, n.XCen, 1, n.Text));
+                ownValueDraw = -1;
+                RememberCells(n, area, colour, strip.Value);
+            }
             else if (under != null && odd <= under.Length / 10)
             {
                 // Mostly one colour, a few lines through it (a box's border): the text on that colour, then the lines
@@ -2457,8 +2719,85 @@ namespace User.FXProRpmSync
         }
 
         /// <summary>Draws a bar; `clip`: only that part of it (drawing back what's under a value).</summary>
+        private static bool Bent(DashElement e) => e.Type == "bar" && e.Orientation == "vertical" && (e.Bulge != 0 || (e.PositionStops != null && e.PositionStops.Count > 1));
+
+        private static int PlaceColour(DashElement e, double percent, int fallback)
+        {
+            var st = e.PositionStops;
+            if (st == null || st.Count == 0) return fallback;
+            if (percent <= st[0].Value) return Rgb565(st[0].Color);
+            for (int i = 1; i < st.Count; i++)
+                if (percent <= st[i].Value)
+                {
+                    Color a = DashColors.Parse(st[i - 1].Color, Color.White), b = DashColors.Parse(st[i].Color, Color.White);
+                    double f = st[i].Value > st[i - 1].Value ? (percent - st[i - 1].Value) / (st[i].Value - st[i - 1].Value) : 1;
+                    // (in steps of an eighth between two stops: a blend pixel by pixel would be a rectangle a row)
+                    f = Math.Round(f * 8) / 8;
+                    return DashColors.To565(Color.FromArgb((int)Math.Round(a.R + (b.R - a.R) * f), (int)Math.Round(a.G + (b.G - a.G) * f), (int)Math.Round(a.B + (b.B - a.B) * f)));
+                }
+            return Rgb565(st[st.Count - 1].Color);
+        }
+
+        /// <summary>
+        /// A bent or graded vertical bar's band between two levels (pixels from where it starts filling), as rectangles:
+        /// each a run of rows that share the band's sideways place and the colour of their place (BarElement.Bulge,
+        /// PositionStops). Lit: the filled part's colour; else 0 (the caller paints what's under it).
+        /// </summary>
+        private List<(Rectangle R, int Colour)> BentSlices(Node n, int from, int to, bool lit)
+        {
+            var e = n.E; var r = n.R; var parts = new List<(Rectangle, int)>();
+            int len = r.Height, bulge = Math.Abs(e.Bulge), th = Math.Max(1, r.Width - bulge);
+            from = Math.Max(0, Math.Min(len, from)); to = Math.Max(0, Math.Min(len, to));
+            int own = DashColors.To565(n.Colour);
+            int runStart = -1, runX = 0, runColour = 0;
+            for (int t = from; t <= to; t++)
+            {
+                int x = 0, colour = 0;
+                if (t < to)
+                {
+                    double u = (t + 0.5 - len / 2.0) / (len / 2.0);
+                    int shift = (int)Math.Round(bulge * (1 - u * u));
+                    x = e.Bulge >= 0 ? r.X + shift : r.Right - th - shift;
+                    colour = lit ? PlaceColour(e, (t + 0.5) * 100.0 / len, own) : 0;
+                }
+                if (runStart >= 0 && (t == to || x != runX || colour != runColour))
+                {
+                    // rows t0..t-1 from the filling end: upwards from the bottom, or downwards from the top (Reverse)
+                    int y = e.Reverse ? r.Y + runStart : r.Bottom - t;
+                    parts.Add((new Rectangle(runX, y, th, t - runStart), runColour));
+                    runStart = -1;
+                }
+                if (t < to && runStart < 0) { runStart = t; runX = x; runColour = colour; }
+            }
+            return parts;
+        }
+
+        private void DrawBent(Node n, Rectangle? clip, bool emptyToo)
+        {
+            var e = n.E; int len = n.R.Height, f = Math.Max(0, Math.Min(len, n.FillEnd));
+            var holes = dynamic.Where(m => m.Index > n.Index && SolidText(m) && m.TextAt.Value.IntersectsWith(n.R)).Select(m => m.TextAt.Value).ToList();
+            int? bg = e.Fill != null ? Rgb565(e.Fill) : (int?)null;
+            if (emptyToo || bg.HasValue)
+                foreach (var (rect, _) in BentSlices(n, f, len, false))
+                {
+                    var part0 = clip.HasValue ? Rectangle.Intersect(rect, clip.Value) : rect;
+                    foreach (var part in Subtract(part0, holes))
+                    {
+                        if (bg == null && !emptyToo) continue;
+                        if (bg == null) { var under = BackgroundIn(part, n.Index); if (under.HasValue) screen.Cmd(Fill(part.X, part.Y, part.Width, part.Height, under.Value)); else Repaint(part, n.Index); }
+                        else screen.Cmd(Fill(part.X, part.Y, part.Width, part.Height, bg.Value));
+                    }
+                }
+            foreach (var (rect, colour) in BentSlices(n, 0, f, true))
+            {
+                var part0 = clip.HasValue ? Rectangle.Intersect(rect, clip.Value) : rect;
+                foreach (var part in Subtract(part0, holes)) screen.Cmd(Fill(part.X, part.Y, part.Width, part.Height, colour));
+            }
+        }
+
         private void DrawBar(Node n, Rectangle? clip = null)
         {
+            if (Bent(n.E)) { DrawBent(n, clip, true); return; }
             var e = n.E; var r = n.R;
             bool vertical = e.Orientation == "vertical";
             int len = vertical ? r.Height : r.Width, f = Math.Max(0, Math.Min(len, n.FillEnd));
@@ -2490,6 +2829,7 @@ namespace User.FXProRpmSync
         /// <summary>A bar's filled part (and its empty part if it has a Fill colour) within `area`, as plain fills.</summary>
         private void BarPixelsIn(Node n, Rectangle area)
         {
+            if (Bent(n.E)) { DrawBent(n, area, false); return; }
             var e = n.E; var r = n.R;
             bool vertical = e.Orientation == "vertical";
             int len = vertical ? r.Height : r.Width, f = Math.Max(0, Math.Min(len, n.FillEnd));
@@ -2506,6 +2846,14 @@ namespace User.FXProRpmSync
             var r = m.R;
             bool vertical = m.E.Orientation == "vertical";
             int t = !vertical ? (m.E.Reverse ? r.Right - 1 - p.X : p.X - r.X) : (m.E.Reverse ? p.Y - r.Y : r.Bottom - 1 - p.Y);
+            if (Bent(m.E))
+            {
+                // (outside its band a bent bar shows what's under it)
+                foreach (var (rect, colour) in BentSlices(m, t, t + 1, t < m.FillEnd))
+                    if (rect.Contains(p)) { if (t < m.FillEnd) return colour; if (m.E.Fill != null) return Rgb565(m.E.Fill); }
+                var below = Composite(new Rectangle(p.X, p.Y, 1, 1), m.Index);
+                return below != null && below.Length > 0 ? below[0] : 0;
+            }
             if (t < m.FillEnd) return DashColors.To565(m.Colour);
             if (m.E.Fill != null) return Rgb565(m.E.Fill);
             var under = Composite(new Rectangle(p.X, p.Y, 1, 1), m.Index);
@@ -2859,7 +3207,7 @@ namespace User.FXProRpmSync
                     if (r != null && ScreenTiles.Registry.TryGetValue(r.Item3, out var jpeg))
                     {
                         if (!pictures.TryGetValue(r.Item3, out var pic))
-                            using (var ms = new System.IO.MemoryStream(jpeg)) pictures[r.Item3] = pic = To565(new Bitmap(Image.FromStream(ms)));
+                            pictures[r.Item3] = pic = To565(ScreenTiles.Decode(jpeg));
                         var mode = g.InterpolationMode;
                         g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
                         g.DrawImage(pic, new Rectangle(r.Item1, r.Item2, pic.Width, pic.Height));
@@ -2969,9 +3317,14 @@ namespace User.FXProRpmSync
                     g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
                     // the screen's glyphs are one line tall and don't reach far past their cells: kept to the line and to
                     // 2 px either side of the text (what DashRenderer.GlyphRuns counts as the text's pixels)
-                    g.SetClip(Rectangle.Intersect(r, new Rectangle(x - 2, y, width + 4, h)));
+                    var lineClip = Rectangle.Intersect(r, new Rectangle(x - 2, y, width + 4, h));
+                    int ci = 0;
                     foreach (var (c, w) in cells)
                     {
+                        // each letter kept to its own cell (the screen's fonts store a letter as a bitmap of exactly its
+                        // width, so none reaches past it)
+                        int cx0 = x, cx1 = x + w; ci++;
+                        g.SetClip(Rectangle.Intersect(lineClip, new Rectangle(cx0, y, cx1 - cx0, h)));
                         var st = g.Save();
                         g.TranslateTransform((float)(x + w / 2.0 + look.Dx), y + look.Baseline - ascent);
                         g.ScaleTransform((float)look.Sx, 1);
