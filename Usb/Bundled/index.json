@@ -12,6 +12,18 @@
   "Sha256": "bd7571664262d34ba4945a8039a2f36b6e1e0cfc004c06c54689b51a0f3ba7aa"
  },
  {
+  "Id": "fx-24",
+  "Library": false,
+  "InLibrary": true,
+  "Name": "FX 24",
+  "Author": "FX Unleashed",
+  "Description": "Endurance dash for Le Mans Ultimate at 60 frames a second: revs, gear, delta and lap times always there, four pages for the race around you, the stint (fuel, virtual energy), tyres and the car.",
+  "Version": "1.0.0",
+  "Source": null,
+  "License": "CC-BY-4.0",
+  "Sha256": "8de8f1229d88f7d48b43c8849017d60307de326afb3bf69642cd6dba259dce8f"
+ },
+ {
   "Id": "halo",
   "Library": true,
   "InLibrary": true,

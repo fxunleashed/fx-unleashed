@@ -252,8 +252,8 @@ static class WorkstreamTests
     {
         var errors = new System.Collections.Generic.List<string>();
         var all = BundledDashes.All(errors);
-        var expected = new[] { "lib-slipstream", "lib-apex", "lib-halo", "lib-nocturne", "lib-nocturne-blue", "lib-nocturne-red", "lmgt3-mclaren-720s", "toyota-gr010-hybrid", "lmp3-ginetta-g61", "lmgt3-aston-martin" };
-        Check("B: all ten dashes come with the plugin", errors.Count == 0 && all.Count == expected.Length && expected.All(id => all.Any(d => d.Id == id)), string.Join("; ", errors));
+        var expected = new[] { "lib-slipstream", "lib-apex", "lib-halo", "lib-nocturne", "lib-nocturne-blue", "lib-nocturne-red", "lmgt3-mclaren-720s", "toyota-gr010-hybrid", "lmp3-ginetta-g61", "lmgt3-aston-martin", "fx-24" };
+        Check("B: all eleven dashes come with the plugin", errors.Count == 0 && all.Count == expected.Length && expected.All(id => all.Any(d => d.Id == id)), string.Join("; ", errors));
         Check("B: each is read-only (built in and bundled) and names its author", all.All(d => d.BuiltIn && d.Bundled && !string.IsNullOrWhiteSpace(d.Author)));
         var lmu = all.Where(d => d.Id == "lmgt3-mclaren-720s" || d.Id == "toyota-gr010-hybrid").ToList();
         Check("B: the two LMU conversions credit Redadeg and say they were converted", lmu.Count == 2 && lmu.All(d => d.Author.Contains("Redadeg") && d.Description.Contains("Converted") && d.Description.Contains("lmu-dashboards.com")));
@@ -270,12 +270,28 @@ static class WorkstreamTests
         {
             DashLibrary.Root = root;
             var list = DashLibrary.Load(null);
-            Check("B: the dash list holds the Mustang and all ten bundled dashes", list.Any(d => d.Id == BuiltInDashes.MustangId) && expected.All(id => list.Any(d => d.Id == id && d.Bundled)));
+            Check("B: the dash list holds the Mustang and all eleven bundled dashes", list.Any(d => d.Id == BuiltInDashes.MustangId) && expected.All(id => list.Any(d => d.Id == id && d.Bundled)));
             var mine = BuiltInDashes.MustangGt3(); mine.Id = "lib-halo"; mine.Name = "Halo, updated from the library"; mine.BuiltIn = false;
             DashTools.Save(mine);
             list = DashLibrary.Load(null);
             Check("B: a file with a bundled dash's id replaces it (no duplicate)", list.Count(d => d.Id == "lib-halo") == 1 && list.First(d => d.Id == "lib-halo").Name.StartsWith("Halo, updated") && !list.First(d => d.Id == "lib-halo").Bundled);
 
+            // a dash handed on with its scripts as one zip: the folder beside the file is found, whatever the path in the file says
+            {
+                var withScripts = BuiltInDashes.MustangGt3(); withScripts.Id = "shared-with-scripts"; withScripts.Name = "Shared"; withScripts.BuiltIn = false;
+                DashTools.Save(withScripts);
+                string file = System.IO.Path.Combine(DashLibrary.Folder, "shared-with-scripts.json"), folder = System.IO.Path.Combine(DashLibrary.Folder, "shared.scripts");
+                System.IO.Directory.CreateDirectory(folder);
+                string ScriptsOf(string written)
+                {
+                    var j = Newtonsoft.Json.Linq.JObject.Parse(System.IO.File.ReadAllText(file)); j["ScriptsFolder"] = written; System.IO.File.WriteAllText(file, j.ToString());
+                    return DashLibrary.Load(null).First(d => d.Id == "shared-with-scripts").ScriptsFolder;
+                }
+                bool fileThere = System.IO.File.Exists(file);
+                Check("B: a scripts folder named without a path is taken from beside the dash file", fileThere && ScriptsOf("shared.scripts") == folder, fileThere ? "" : "the saved file has another name");
+                Check("B: a scripts folder whose path isn't on this PC is taken from beside the dash file", fileThere && ScriptsOf(@"Q:\elsewhere\Dashes\shared.scripts") == folder);
+                Check("B: a scripts folder that exists where the file says is used as it is", fileThere && ScriptsOf(root) == root);
+            }
             // the library recognises them as installed, and offers an update only for a newer version
             var s = new UsbSettings();
             var item = new LibraryItem { Id = "slipstream", Name = "SLIPSTREAM", Version = "1.0.1" };

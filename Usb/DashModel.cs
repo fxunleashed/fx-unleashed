@@ -440,6 +440,16 @@ namespace User.FXProRpmSync
                         if (d.FormatVersion > DashDefinition.CurrentFormat)
                             throw new Exception($"made for a newer version of the plugin (dash format {d.FormatVersion}, this plugin reads up to {DashDefinition.CurrentFormat}): update the plugin");
                         d.FilePath = file;
+                        // Its scripts folder (a dash converted with its SimHub helpers): a path that isn't whole is taken from
+                        // the dash file's own folder, and so is one that points nowhere on this PC when a folder of that name
+                        // stands beside the file. So a dash and its scripts can be handed on as one zip, unpacked here.
+                        if (!string.IsNullOrWhiteSpace(d.ScriptsFolder))
+                        {
+                            string here = Path.GetDirectoryName(file), given = d.ScriptsFolder.TrimEnd('\\', '/');
+                            string beside = Path.Combine(here, Path.GetFileName(given));
+                            if (!Path.IsPathRooted(given)) d.ScriptsFolder = Path.Combine(here, given);
+                            else if (!Directory.Exists(given) && Directory.Exists(beside)) d.ScriptsFolder = beside;
+                        }
                         if (string.IsNullOrWhiteSpace(d.Id)) d.Id = "file:" + Path.GetFileNameWithoutExtension(file);
                         if (string.IsNullOrWhiteSpace(d.Name)) d.Name = Path.GetFileNameWithoutExtension(file);
                         // a file with a bundled dash's Id (installed or updated from the library, or the user's own copy) takes its place
